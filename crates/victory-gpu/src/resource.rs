@@ -1445,6 +1445,34 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // Diagnostics (2026-11-27, heads of noise): the copy that goes held what
+    // the card copied into it ([`crate::texture::host_written`]); the one
+    // made in its place is filled from title memory, which those copies
+    // never reached. `let_go_idle` keeps such copies; this did not look.
+    // `VICTORY_GROW_HOST_WRITTEN=0` (an experiment): it stays as it is.
+    if crate::texture::host_wrote(this as usize) {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_GROW_HOST_WRITTEN").is_some_and(|v| v == "0"));
+        let n = SAID.fetch_add(1, Relaxed) + 1;
+        if n <= 32 || n.is_power_of_two() {
+            tracing::warn!(
+                resource = format_args!("{this:?}"),
+                width = r.desc.width,
+                height = r.desc.height,
+                format = r.desc.format,
+                levels = r.desc.mip_levels,
+                held_from = host.base,
+                wanted_from = first,
+                kept = keep,
+                times = n,
+                "a host copy the card copied into is made again with more levels: the new one is filled from title memory, which the copies never reached (VICTORY_GROW_HOST_WRITTEN=0: kept)"
+            );
+        }
+        if keep {
+            return;
+        }
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -1565,6 +1593,56 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         }
     }
     same.then_some(other)
+}
+
+/// Says (once per kind of pair, at most 64 lines) that the texture the
+/// title placed at `address` ([`texture_at`]), `this`, lies inside the
+/// memory of a texture the host renders to or writes without starting
+/// where that texture starts. [`alias_of`] finds only a view at the very
+/// start; one placed further in (a level, a layer, a corner of an atlas) is
+/// filled from title memory, which the host's writes never reach: what
+/// lay there before (another texture's bytes) or zeros. Diagnostics for
+/// textures that read as noise or black where the title rendered them.
+#[cfg(windows)]
+fn placed_inside_target(address: u64, this: This) {
+    // (The other texture is read under the table's lock: it leaves the
+    // table before it is freed.)
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&start, &other)) = targets.range(..address).next_back() else {
+        return;
+    };
+    let (r, o) = (resource(this), resource(other as This));
+    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
+        return;
+    };
+    if address >= start.saturating_add(size) {
+        return;
+    }
+    let pair = [
+        r.desc.width as u32,
+        r.desc.height,
+        r.desc.format,
+        u32::from(r.desc.mip_levels),
+        o.desc.width as u32,
+        o.desc.height,
+        o.desc.format,
+        u32::from(o.desc.mip_levels),
+    ];
+    let flags = o.desc.flags;
+    drop(targets);
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 8]>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 64 && said.insert(pair) {
+        tracing::warn!(
+            view = ?this,
+            texture = ?(other as This),
+            offset = format_args!("{:#x}", address - start),
+            target_bytes = size,
+            target_flags = format_args!("{flags:#x}"),
+            "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
+        );
+    }
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -3186,6 +3264,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
+    placed_inside_target(address, out);
     resource(out)
         .host
         .placed
@@ -4774,4 +4853,20 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
     }
+}
+
+/// Diagnostics: the textures the title placed in `[at, at + bytes)` other
+/// than `not` (address, description, resource, whether a host copy of it
+/// is made), at most 8.
+#[cfg(windows)]
+pub(crate) fn placed_within(at: u64, bytes: u64, not: usize) -> Vec<(u64, [u32; 14], usize, bool)> {
+    let found: Vec<(u64, [u32; 14], usize)> = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        map.range((at, [0u32; 14])..(at.saturating_add(bytes), [0u32; 14]))
+            .filter(|(_, r)| **r != not)
+            .take(8)
+            .map(|((address, desc), r)| (*address, *desc, *r))
+            .collect()
+    };
+    found.into_iter().map(|(a, d, r)| (a, d, r, made_copy(r as This).is_some())).collect()
 }

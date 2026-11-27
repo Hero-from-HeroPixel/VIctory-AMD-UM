@@ -1237,11 +1237,43 @@ extern "system" fn copy_texture_region(
         let over = *OVER.get_or_init(|| match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
             Ok("0") => 0,
             Ok("title") => 1,
-            _ => 2,
+            // `unused`: zeros only where no list used the texture and no
+            // upload of it is staged, as it was until 2026-11-27.
+            Ok("unused") => 2,
+            // The default: zeros also where a list used the texture or its
+            // upload is staged, if it is block-compressed. Heads of dense
+            // coloured noise (runs heads and zeros, 2026-11-27): of the first
+            // 64 such copies 22 went into textures already drawn with (the
+            // first atlas among them), which then got what title memory held
+            // under the copy: older textures of other formats that had lived
+            // there. With zeros there, 512 bakes and no such head.
+            _ => 3,
         });
         if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+            let (used, staged) = (list.used(dst.resource as usize), crate::texture::is_staged(dst.resource));
+            // SAFETY: a live texture.
+            let d = unsafe { to.GetDesc() };
+            let compressed = matches!(d.Format.0, 70..=84 | 94..=99);
+            let zeroed = over >= 2 && !used && !staged || over == 3 && compressed;
+            if compressed {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    tracing::info!(
+                        resource = format_args!("{:?}", dst.resource),
+                        memory = format_args!("{:?}", crate::resource::texture_memory(dst.resource).map(|m| m.0)),
+                        width = d.Width,
+                        height = d.Height,
+                        format = d.Format.0,
+                        levels = d.MipLevels,
+                        used,
+                        staged,
+                        zeroed,
+                        "the first copy into a block-compressed texture of the title's: what the copy does not write is zeros (zeroed) or what title memory holds (VICTORY_COPY_OVER_TITLE)"
+                    );
+                }
+            }
+            if zeroed {
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);

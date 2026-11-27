@@ -181,6 +181,11 @@ enum Console {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    // (After the log is there, so that its line is kept.)
+    // Before anything else can take the address space it needs (the upload
+    // pool of memory shaders read by address; address space only, no commit).
+    #[cfg(windows)]
+    victory_hle::reserve_upload_space();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

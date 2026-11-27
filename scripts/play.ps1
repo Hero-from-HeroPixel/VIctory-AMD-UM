@@ -30,6 +30,10 @@ if ($Safe) {
     # from 2 MiB on the card. To go back: -More @{VICTORY_PORT_CONSTANTS='0'; VICTORY_CARD_BUFFERS_MIN_MB='4'}
     $settings.VICTORY_PORT_CONSTANTS = '1'; $settings.VICTORY_PORT_CONSTANTS_ORDER = '0'
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '2'
+    # Measured 2026-11-27 (ab-ports2, standing, 5,200 draws): 47.6 ms a frame without, 40.7 with.
+    # What shaders write into copies of write-combined title memory of 1 MiB or more stays on the
+    # card. To go back: -More @{VICTORY_WC_NO_BACK='0'}
+    $settings.VICTORY_WC_NO_BACK = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_AMBIENT_RT = '0.7,1.5' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }

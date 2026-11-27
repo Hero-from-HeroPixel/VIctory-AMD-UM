@@ -588,6 +588,31 @@ pub(crate) fn host_written(resource: This) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            // The other way round from `placed_in_host_written`, which looks
+            // only when a placed texture is first made: placed textures made
+            // BEFORE this copy, in the same memory. They are filled from title
+            // memory and never see what the card copies here.
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            for (address, desc, other, copy) in crate::resource::placed_within(at as u64, bytes, resource as usize) {
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    tracing::warn!(
+                        copied = format_args!("{resource:?}"),
+                        copied_address = format_args!("{:#x}", at as u64),
+                        copied_bytes = bytes,
+                        copied_width = words[4],
+                        copied_height = words[6],
+                        copied_format = words[8],
+                        placed = format_args!("{other:#x}"),
+                        placed_offset = address - at as u64,
+                        placed_width = desc[4],
+                        placed_height = desc[6],
+                        placed_layers_levels = format_args!("{:#x}", desc[7]),
+                        placed_format = desc[8],
+                        placed_has_host_copy = copy,
+                        "a texture the card copies into has another placed texture in its memory, made before: that one is filled from title memory, which the copy never reaches"
+                    );
+                }
+            }
         }
     }
 }

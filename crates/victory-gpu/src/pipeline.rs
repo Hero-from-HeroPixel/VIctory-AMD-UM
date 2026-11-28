@@ -121,6 +121,15 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(windows)]
+            if crate::device::refused::matching::on() {
+                use victory_shader::{Container, FourCC};
+                let programs = Container::parse(bytes).ok().and_then(|c| {
+                    let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+                    victory_shader::native_programs(part.data).ok()
+                });
+                crate::device::refused::matching::created(&programs.unwrap_or_default());
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -643,6 +652,12 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
+    if crate::device::refused::matching::on() {
+        for s in shaders.iter().filter(|s| s.stage == "compute") {
+            crate::device::refused::matching::followed(&s.container);
+        }
+    }
+    #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
@@ -677,6 +692,7 @@ pub(crate) extern "system" fn create_graphics(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    crate::device::refused::creation();
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -699,6 +715,7 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    crate::device::refused::creation();
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -771,6 +788,7 @@ pub(crate) extern "system" fn create_stream(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    crate::device::refused::creation();
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -812,6 +830,28 @@ pub(crate) extern "system" fn create_stream(
         iid,
         out,
     )
+}
+
+/// Writes a refused precompiled description's parts as `name` in the
+/// folder `precompiled` of the pipeline cache (`VICTORY_PRECOMPILED_MATCH=1`,
+/// `crate::device::refused::matching`): for each part its name in 8 bytes,
+/// its length in 8, then its bytes.
+#[cfg(windows)]
+pub(crate) fn keep_precompiled(name: &str, parts: &[(&'static str, Vec<u8>)]) {
+    let Some(dir) = library::folder().map(|d| d.join("precompiled")) else {
+        return;
+    };
+    let mut file = Vec::new();
+    for (part, bytes) in parts {
+        let mut tag = [0u8; 8];
+        tag[..part.len().min(8)].copy_from_slice(&part.as_bytes()[..part.len().min(8)]);
+        file.extend_from_slice(&tag);
+        file.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        file.extend_from_slice(bytes);
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(name), file)) {
+        tracing::warn!(%e, name, "a refused precompiled description could not be kept");
+    }
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

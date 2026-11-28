@@ -1030,6 +1030,18 @@ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
 /// Slots the pass found up to date already: their texture is uploaded by
 /// the draws that read it through a table (it has a staging buffer).
 pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
+/// Slots whose texture had a staging buffer that did not hold the levels
+/// the slot shows, or was of an older copy: uploaded here now
+/// (`VICTORY_TABLED_LEVELS=0`: counted, and taken as uploaded as before).
+pub(crate) static HEAP_TEXTURES_TABLED_SHORT: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_TABLED_LEVELS=0`: a slot picked by index counts as uploaded by
+/// table draws whenever its texture has a staging buffer, whatever levels
+/// that holds (as before).
+fn tabled_levels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_none_or(|v| v != "0"))
+}
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, and the frames the oldest due one has waited.
@@ -3070,6 +3082,7 @@ impl State {
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_restored(index, write, crate::descriptor::host::RESTORED_AWAY);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);
@@ -3186,15 +3199,29 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
-            // The host copy holds these very bytes: nothing to upload.
+            let staged = crate::texture::is_staged(resource);
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // But only if that buffer holds the levels THIS slot shows, of
+            // the copy the texture has now: a table draw stages from its own
+            // view's first level, and a slot that shows larger levels of a
+            // copy grown since was taken as uploaded with those levels never
+            // filled (black close by, right further off, until the slot was
+            // written again). `VICTORY_TABLED_LEVELS=0`: as before.
+            let tabled = staged && {
+                let covers = crate::texture::staged_covers(resource, first);
+                if !covers {
+                    HEAP_TEXTURES_TABLED_SHORT.fetch_add(1, Ordering::Relaxed);
+                }
+                covers || !tabled_levels()
+            };
+            // The host copy holds these very bytes: nothing to upload.
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                host.texture_slot_restored(index, write, crate::descriptor::host::RESTORED_SAME);
                 if shows_other && let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
                 }
@@ -3313,6 +3340,7 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
+                host.texture_slot_restored(index, write, crate::descriptor::host::RESTORED_TABLED);
                 host.texture_slot_done(index, write, again);
                 continue;
             }
@@ -3335,6 +3363,9 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if host.texture_slot_restored(index, write, crate::descriptor::host::RESTORED_UPLOADED) {
+                crate::descriptor::host::STALE_KINDS[crate::descriptor::host::RESTORED_BYTES].fetch_add(bytes, Ordering::Relaxed);
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

@@ -36,8 +36,9 @@ const ALLOCATOR_IIDS: [Iid; 4] = [
 /// The list interfaces up to `ID3D12GraphicsCommandList6` (the table has
 /// all their slots): those whose ids are the same as on PC, the console's
 /// own List5 and List6 (the title asks for List6), then the
-/// device child's.
-const LIST_IIDS: [Iid; 10] = [
+/// device child's, then List7 and List8 (the newer table has their
+/// barrier and allocation methods).
+const LIST_IIDS: [Iid; 12] = [
     guid(
         0x7116d91c,
         0xe7e4,
@@ -88,6 +89,18 @@ const LIST_IIDS: [Iid; 10] = [
     ),
     PAGEABLE_IIDS[1],
     PAGEABLE_IIDS[2],
+    guid(
+        0xdd171223,
+        0x8b61,
+        0x4769,
+        [0x90, 0xe3, 0x16, 0x0c, 0xcd, 0xe4, 0xe2, 0xc1],
+    ),
+    guid(
+        0xee936ef9,
+        0x599d,
+        0x4d28,
+        [0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51],
+    ),
 ];
 
 #[repr(C)]
@@ -1775,7 +1788,7 @@ impl Upload {
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
         return std::ptr::null_mut();
@@ -2135,6 +2148,9 @@ pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
+    /// The bits of the value that are compared (all of them for a 64-bit
+    /// wait, which has no mask).
+    mask: u64,
     wide: bool,
 }
 
@@ -2198,9 +2214,9 @@ impl ValueWait {
     /// for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
         let (value, reference) = if self.wide {
-            (value, self.reference)
+            (value & self.mask, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (value & self.mask & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
         };
         match self.comparison {
             1 => false,
@@ -2259,11 +2275,12 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: u64, wide: bool) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
+        mask,
         wide,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2272,6 +2289,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             address = format_args!("{address:#x}"),
             comparison,
             reference,
+            mask = format_args!("{mask:#x}"),
             wide,
             met = wait.met(),
             "a list waits for a memory value"
@@ -2297,11 +2315,20 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// Wait32BitValueX `(address, comparison, reference, mask, flags)`: the
+/// memory's value under the mask against the reference.
+/// shortcut: the flags are ignored.
+extern "system" fn wait_value(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+) {
+    wait_for(this, address, comparison, reference.into(), mask.into(), false);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, u64::MAX, true);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2511,8 +2538,8 @@ const fn newer_slot(slot: usize) -> usize {
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
 /// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// 0x470 is OMSetSampleMaskX (the console header's name).
+/// shortcut: the sample mask is ignored until a title shows it matters.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, ignored_state as *const ()),
     (146, barrier_groups as *const ()),

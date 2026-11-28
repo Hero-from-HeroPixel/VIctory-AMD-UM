@@ -34,6 +34,13 @@ if ($Safe) {
     # What shaders write into copies of write-combined title memory of 1 MiB or more stays on the
     # card. To go back: -More @{VICTORY_WC_NO_BACK='0'}
     $settings.VICTORY_WC_NO_BACK = '1'
+    # The title's physical memory in sections of 256 MB (2026-11-27; five runs, 132 samples after the
+    # first minute in the world: none over 100 ms a frame, the longest 80.8; six runs without: six
+    # over 100 ms, the longest 230.6). A Windows worker that rebuilds large pages walks every view of
+    # a section for each page it moves, and the title's memory was one section of 6.1 GiB in about
+    # 100,000 views. 256 or more: the 185 MB heap of port 1 must fit in one. To go back:
+    # -More @{VICTORY_SECTION_MB='0'}
+    $settings.VICTORY_SECTION_MB = '256'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_AMBIENT_RT = '0.7,1.5' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }

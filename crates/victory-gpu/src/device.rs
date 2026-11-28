@@ -30,8 +30,10 @@ pub static IID: Iid = guid(
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
 /// `ID3D12Device8`, and `ID3D12Device11`, which the title creates
-/// its device as. Each level's table is the one before plus its methods.
-const LEVEL_IIDS: [Iid; 9] = [
+/// its device as; then `ID3D12Device9` and `ID3D12Device10`, last so that the
+/// others keep their places. Each level's table is the one before plus its
+/// methods.
+const LEVEL_IIDS: [Iid; 11] = [
     guid(
         0x77acce80,
         0x638e,
@@ -85,6 +87,18 @@ const LEVEL_IIDS: [Iid; 9] = [
         0xd457,
         0x444e,
         [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
+    ),
+    guid(
+        0x4c80e962,
+        0xf032,
+        0x4f60,
+        [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c],
+    ),
+    guid(
+        0x517f8718,
+        0xaa66,
+        0x49f9,
+        [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31],
     ),
 ];
 
@@ -346,7 +360,326 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
+/// Whether the title makes a pipeline the usual way after one of its
+/// precompiled loads is refused ([`unknown_pipeline`]): what each thread
+/// does next after a refusal. If the title falls back, nearly every refusal
+/// is followed on its thread by a usual creation, at once; if it goes
+/// without, by the next refusal.
+pub(crate) mod refused {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        /// When this thread's last refusal was and of which kind (0
+        /// graphics, 1 compute), until its next pipeline call.
+        static AT: Cell<Option<(Instant, usize)>> = const { Cell::new(None) };
+    }
+    /// Refusals whose thread's next pipeline call was a usual creation, by
+    /// the refusal's kind.
+    pub(crate) static FOLLOWED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    /// Those of them that came within a millisecond.
+    pub(crate) static SOON: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    /// Refusals whose thread's next pipeline call was another refusal.
+    pub(crate) static NOT_FOLLOWED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    /// Usual creations in all.
+    pub(crate) static NORMAL: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn refusal(kind: usize) {
+        if let Some((_, before)) = AT.replace(Some((Instant::now(), kind))) {
+            NOT_FOLLOWED[before].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A usual creation (graphics, compute or stream) on this thread.
+    pub(crate) fn creation() {
+        let n = NORMAL.fetch_add(1, Relaxed) + 1;
+        if let Some((at, kind)) = AT.take() {
+            FOLLOWED[kind].fetch_add(1, Relaxed);
+            if at.elapsed() < Duration::from_millis(1) {
+                SOON[kind].fetch_add(1, Relaxed);
+            }
+        }
+        #[cfg(windows)]
+        if n.is_multiple_of(4096) && matching::on() {
+            matching::report();
+        }
+        #[cfg(not(windows))]
+        let _ = n;
+    }
+
+    /// `VICTORY_PRECOMPILED_MATCH=1`: whether the programs of the refused
+    /// loads reach us the usual way at all, at any time and on any thread
+    /// (what the counters above cannot tell of a title that loads a batch
+    /// and creates later). Each refused description's stage code is hashed,
+    /// and so is the console code of every shader container the title
+    /// creates a pipeline with; the report says how many descriptions have
+    /// every stage among them. By the whole code (which never matches: the
+    /// refused code is another compilation), and by the bytes it starts with,
+    /// which name the shader (`MARK`).
+    /// shortcut: costs the unpacking of every container at creation; a
+    /// diagnostic, off unless set.
+    #[cfg(windows)]
+    pub(crate) mod matching {
+        use std::collections::HashSet;
+        use std::sync::{Mutex, OnceLock};
+
+        pub(crate) fn on() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| crate::switch::on("VICTORY_PRECOMPILED_MATCH"))
+        }
+
+        /// Stage code keys of one description: whole, and the first [`MARK`] bytes.
+        type Stages = [Option<(u128, u128)>; 7];
+
+        #[derive(Default)]
+        struct State {
+            /// Keys of the console code of the containers created with.
+            whole: HashSet<u128>,
+            start: HashSet<u128>,
+            /// The refused descriptions, by kind.
+            refused: [Vec<Stages>; 2],
+            /// Descriptions or stage code that could not be read.
+            unread: u32,
+        }
+        static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+        fn key(bytes: &[u8]) -> u128 {
+            let hash = blake3::hash(bytes);
+            let mut k = [0u8; 16];
+            k.copy_from_slice(&hash.as_bytes()[..16]);
+            u128::from_le_bytes(k)
+        }
+
+        /// The bytes a program's code starts with that name its shader: two
+        /// instructions that do nothing and carry a 128-bit hash, 12 bytes
+        /// each. Read from the pairs of run `pairs`: in all 32 the refused
+        /// code and the container's program agree in exactly these 24 bytes
+        /// and at the end, and differ between (the refused one is another
+        /// compilation of the same shader, with a third such instruction).
+        const MARK: usize = 24;
+
+        fn keys(code: &[u8]) -> (u128, u128) {
+            (key(code), key(&code[..code.len().min(MARK)]))
+        }
+
+        /// A refused description at `desc`: five words (root signature,
+        /// packet and its size, metadata and its size), then for each stage
+        /// four (code, its size, metadata, its size): seven stages for
+        /// graphics, one for compute.
+        pub(in super::super) fn refusal(kind: usize, desc: *const u8) {
+            const MOST: usize = 4 << 20;
+            let stages = if kind == 1 { 1 } else { 7 };
+            let mut raw = [0u8; (5 + 4 * 7) * 8];
+            let raw = &mut raw[..(5 + 4 * stages) * 8];
+            let mut found: Stages = [None; 7];
+            let mut unread = 0;
+            if desc.is_null() || !crate::host::read_into(desc, raw) {
+                unread += 1;
+            } else {
+                let word = |i: usize| {
+                    let mut w = [0u8; 8];
+                    w.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+                    u64::from_le_bytes(w) as usize
+                };
+                for (s, slot) in found.iter_mut().enumerate().take(stages) {
+                    let (at, size) = (word(5 + 4 * s), word(6 + 4 * s));
+                    if at == 0 || size == 0 {
+                        continue;
+                    }
+                    let mut code = vec![0u8; size.min(MOST)];
+                    if size <= MOST && crate::host::read_into(at as *const u8, &mut code) {
+                        *slot = Some(keys(&code));
+                    } else {
+                        unread += 1;
+                    }
+                }
+            }
+            {
+                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let state = state.get_or_insert_with(State::default);
+                state.refused[kind].push(found);
+                state.unread += unread;
+            }
+            keep(kind, raw, stages);
+        }
+
+        /// How many descriptions of each kind are kept whole.
+        const KEPT: u32 = 32;
+
+        thread_local! {
+            /// This thread's last refused compute description, kept whole
+            /// (its number and its parts) until the creation that follows.
+            static PENDING: std::cell::RefCell<Option<(u32, Vec<Part>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        type Part = (&'static str, Vec<u8>);
+
+        /// The first [`KEPT`] descriptions of each kind, whole (packet,
+        /// metadata, and each stage's code and metadata), for reading how
+        /// they differ from the containers: the whole-code and start keys
+        /// matched almost none of the compute ones, which are known to be
+        /// created the usual way straight after (run `match`). A graphics
+        /// one is written at once; a compute one waits for the creation
+        /// that follows on its thread ([`followed`]) and is written with
+        /// that container beside it. They hold the title's code: they stay
+        /// in the cache folder.
+        fn keep(kind: usize, raw: &[u8], stages: usize) {
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            static COUNT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+            if COUNT[kind].load(Relaxed) >= KEPT {
+                return;
+            }
+            let n = COUNT[kind].fetch_add(1, Relaxed);
+            if n >= KEPT {
+                return;
+            }
+            let word = |i: usize| {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+                u64::from_le_bytes(w) as usize
+            };
+            let read = |at: usize, size: usize| {
+                let mut bytes = vec![0u8; size.min(1 << 20)];
+                (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then_some(bytes)
+            };
+            const NAMES: [[&str; 2]; 7] = [
+                ["code0", "smeta0"],
+                ["code1", "smeta1"],
+                ["code2", "smeta2"],
+                ["code3", "smeta3"],
+                ["code4", "smeta4"],
+                ["code5", "smeta5"],
+                ["code6", "smeta6"],
+            ];
+            let mut parts: Vec<Part> = Vec::new();
+            for (name, at) in [("packet", 1), ("meta", 3)] {
+                parts.extend(read(word(at), word(at + 1)).map(|b| (name, b)));
+            }
+            for (s, names) in NAMES.iter().enumerate().take(stages) {
+                for (name, at) in [(names[0], 5 + 4 * s), (names[1], 7 + 4 * s)] {
+                    parts.extend(read(word(at), word(at + 1)).map(|b| (name, b)));
+                }
+            }
+            if kind == 1 {
+                PENDING.with(|p| *p.borrow_mut() = Some((n, parts)));
+            } else {
+                crate::pipeline::keep_precompiled(&format!("graphics-{n:02}.bin"), &parts);
+            }
+        }
+
+        /// A usual compute creation with `container`, on a thread whose
+        /// last refused compute description was kept: both are written,
+        /// and how the description's code lies against the container's
+        /// program is logged (lengths, how far they agree from the start
+        /// and from the end, and where the start of each is found in the
+        /// other).
+        pub(crate) fn followed(container: &[u8]) {
+            let Some((n, mut parts)) = PENDING.with(|p| p.borrow_mut().take()) else {
+                return;
+            };
+            use victory_shader::{Container, FourCC};
+            let programs = Container::parse(container)
+                .ok()
+                .and_then(|c| {
+                    let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+                    victory_shader::native_programs(part.data).ok()
+                })
+                .unwrap_or_default();
+            let blob = parts.iter().find(|p| p.0 == "code0").map(|p| p.1.clone()).unwrap_or_default();
+            for p in &programs {
+                let native = &p.code;
+                let prefix = blob.iter().zip(native).take_while(|(a, b)| a == b).count();
+                let suffix = blob.iter().rev().zip(native.iter().rev()).take_while(|(a, b)| a == b).count();
+                let find = |hay: &[u8], needle: &[u8]| {
+                    let needle = &needle[..needle.len().min(32)];
+                    (needle.len() >= 8).then(|| hay.windows(needle.len()).position(|w| w == needle)).flatten()
+                };
+                let zeros = blob.iter().rev().take_while(|&&b| b == 0).count();
+                tracing::info!(
+                    n,
+                    refused_code = blob.len(),
+                    refused_trailing_zeros = zeros,
+                    container_code = native.len(),
+                    same_from_start = prefix,
+                    same_from_end = suffix,
+                    container_start_in_refused = ?find(&blob, native),
+                    refused_start_in_container = ?find(native, &blob),
+                    refused_first = format_args!("{:02x?}", &blob[..blob.len().min(16)]),
+                    container_first = format_args!("{:02x?}", &native[..native.len().min(16)]),
+                    "a refused compute description against the container created after it"
+                );
+                parts.push(("native", native.clone()));
+            }
+            parts.push(("contain", container.to_vec()));
+            crate::pipeline::keep_precompiled(&format!("compute-{n:02}.bin"), &parts);
+        }
+
+        /// The console programs of a container met for the first time.
+        pub(crate) fn created(programs: &[victory_shader::NativeProgram]) {
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let state = state.get_or_insert_with(State::default);
+            for p in programs {
+                let (whole, start) = keys(&p.code);
+                state.whole.insert(whole);
+                state.start.insert(start);
+            }
+        }
+
+        /// One line for each kind: the descriptions, how many have every
+        /// stage's code among the created containers' (whole, and by its
+        /// start), how many have none, and the same stage by stage (pixel,
+        /// vertex, geometry, then the four others; compute alone).
+        pub(crate) fn report() {
+            let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = state.as_ref() else {
+                return;
+            };
+            for (kind, name) in ["graphics", "compute"].into_iter().enumerate() {
+                let (mut all, mut all_start, mut none, mut empty) = (0u32, 0u32, 0u32, 0u32);
+                let mut by_stage = [[0u32; 3]; 7];
+                for stages in &state.refused[kind] {
+                    let with: Vec<_> = stages.iter().flatten().collect();
+                    if with.is_empty() {
+                        empty += 1;
+                        continue;
+                    }
+                    let whole = with.iter().filter(|k| state.whole.contains(&k.0)).count();
+                    let start = with.iter().filter(|k| state.start.contains(&k.1)).count();
+                    all += u32::from(whole == with.len());
+                    all_start += u32::from(start == with.len());
+                    none += u32::from(start == 0);
+                    for (s, k) in stages.iter().enumerate() {
+                        if let Some(k) = k {
+                            by_stage[s][0] += 1;
+                            by_stage[s][1] += u32::from(state.whole.contains(&k.0));
+                            by_stage[s][2] += u32::from(state.start.contains(&k.1));
+                        }
+                    }
+                }
+                tracing::info!(
+                    kind = name,
+                    descriptions = state.refused[kind].len(),
+                    every_stage_created = all,
+                    every_stage_created_by_start = all_start,
+                    no_stage_created = none,
+                    without_code = empty,
+                    stages_total_whole_start = format_args!("{by_stage:?}"),
+                    created_programs = state.whole.len(),
+                    unread = state.unread,
+                    usual_creations = super::NORMAL.load(std::sync::atomic::Ordering::Relaxed),
+                    "refused precompiled pipelines against the programs created the usual way"
+                );
+            }
+        }
+    }
+}
+
+/// Device methods 0x1c8 and 0x218 (`SLOT`): DeserializeGraphicsPipelineStateX
+/// and DeserializeComputePipelineStateX by the console header's names, which
+/// make a pipeline from one compiled ahead of time to console GPU code (a
+/// root signature, a register packet, metadata, then code and metadata for
+/// each stage). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
 /// object `out` names and draws with it; on failure it goes without that
@@ -365,6 +698,15 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    let kind = usize::from(SLOT == 0x218);
+    refused::refusal(kind);
+    #[cfg(windows)]
+    if refused::matching::on() {
+        refused::matching::refusal(kind, desc);
+        if calls.is_power_of_two() {
+            refused::matching::report();
+        }
+    }
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -393,6 +735,10 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
+            then_created = refused::FOLLOWED[kind].load(Ordering::Relaxed),
+            then_created_within_1ms = refused::SOON[kind].load(Ordering::Relaxed),
+            then_refused_again = refused::NOT_FOLLOWED[kind].load(Ordering::Relaxed),
+            normal_creations = refused::NORMAL.load(Ordering::Relaxed),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
@@ -467,9 +813,20 @@ static FUNCTIONS: Table<160> = {
     f[80] = frame::wait as *const (); // 0x280
     f[81] = frame::statistics as *const (); // 0x288
     f[86] = pipeline::create_stream as *const (); // 0x2b0
+    f[95] = resource::allocation_info1 as *const (); // 0x2f8
     f[108] = resource::allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428
+    // Unwritten methods that return a value, not a status: an adapter id,
+    // a driver hint's old value, debug flags, a fence location's handle,
+    // the driver id check, a view's level index, "is a debug server live".
+    f[43] = object::missing_value::<{ object::DEVICE }, 43> as *const (); // 0x158
+    f[49] = object::missing_value::<{ object::DEVICE }, 49> as *const (); // 0x188
+    f[53] = object::missing_value::<{ object::DEVICE }, 53> as *const (); // 0x1a8
+    f[64] = object::missing_value::<{ object::DEVICE }, 64> as *const (); // 0x200
+    f[103] = object::missing_value::<{ object::DEVICE }, 103> as *const (); // 0x338
+    f[117] = object::missing_value::<{ object::DEVICE }, 117> as *const (); // 0x3a8
+    f[135] = object::missing_value::<{ object::DEVICE }, 135> as *const (); // 0x438
     Table(f)
 };
 

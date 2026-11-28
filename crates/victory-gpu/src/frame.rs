@@ -298,7 +298,8 @@ mod pace {
     }
 }
 
-/// Device method: no statistics are kept, so none are returned.
+/// Device method: no statistics are kept, so none are returned: `S_FALSE`
+/// with a count of 0, the console's answer when it has none for the token.
 pub(crate) extern "system" fn statistics(
     _: This,
     _token: u64,
@@ -310,7 +311,7 @@ pub(crate) extern "system" fn statistics(
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
     }
-    S_OK
+    S_FALSE
 }
 
 #[cfg(test)]

@@ -952,6 +952,22 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// The most of the card's memory taken as this process's budget, in bytes,
+/// whatever the system gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least; not
+/// given: the system's budget). What is kept on the card is sized from the
+/// budget, and on this driver the card's memory is charged to the process's
+/// commit as well: a smaller budget leaves that much more to commit, at the
+/// cost of textures held back. (From the NVIDIA line.)
+fn vram_budget_cap() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
+        let mb = mb.max(2048);
+        tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
+        Some(mb << 20)
+    })
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -9608,22 +9624,39 @@ impl Meter {
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
                     let [same, parts, tails] =
                         [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                    let kinds = crate::descriptor::host::STALE_KINDS.each_ref().map(|k| k.load(Ordering::Relaxed));
                     tracing::info!(
                         "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
                          {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
-                         the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
+                         the draws that read them through tables ({} more whose staging did not hold the levels they show: \
+                         uploaded here; VICTORY_TABLED_LEVELS=0: left), {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                         {} made slots found unmapped and made null",
+                         {} made slots found unmapped and made null; of the slots made stale, {} of views at address 0, {} at the \
+                         newer view's start of the same texture in another size, {} at that start of another description, {} at \
+                         another start within 4 KiB; VICTORY_STALE_TEXTURES={}: {} made due in place of null, of them {} uploaded \
+                         ({} MB), {} found holding those bytes already, {} found unmapped, {} read by table draws",
                         crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
+                        crate::draw::HEAP_TEXTURES_TABLED_SHORT.load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
+                        kinds[0],
+                        kinds[1],
+                        kinds[2],
+                        kinds[3],
+                        crate::descriptor::host::stale_rule_name(),
+                        kinds[4],
+                        kinds[crate::descriptor::host::RESTORED_UPLOADED],
+                        kinds[crate::descriptor::host::RESTORED_BYTES] >> 20,
+                        kinds[crate::descriptor::host::RESTORED_SAME],
+                        kinds[crate::descriptor::host::RESTORED_AWAY],
+                        kinds[crate::descriptor::host::RESTORED_TABLED]
                     );
                 }
                 tracing::info!(
@@ -9655,6 +9688,11 @@ impl Meter {
                             / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
                         crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                     );
+                }
+                // Slot eviction's counts (`VICTORY_SLOT_EVICT=1`; nothing
+                // without it): every 10 s at most, when one changed.
+                if let Some(line) = crate::resource::slot_evict_line() {
+                    tracing::info!("{line}");
                 }
                 {
                     let mode = crate::watch::page_writes();
@@ -10235,7 +10273,9 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
+        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

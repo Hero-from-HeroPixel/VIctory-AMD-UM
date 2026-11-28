@@ -82,8 +82,10 @@ impl Fields {
     }
 }
 
-/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
-fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`
+/// (the console has three more, 6 to 8, border modes of its own, which the
+/// host refuses).
+pub(crate) fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     match mode {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,

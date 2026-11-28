@@ -676,6 +676,32 @@ fn pool_chunk() -> usize {
     *PAGES
 }
 
+/// The pages of one section without [`pool_in_place`]
+/// (`VICTORY_SECTION_MB`; 0, the default: one section for each call, as
+/// before; at most 2048), reserved and committed page by page as before.
+///
+/// Why: the host's worker that rebuilds large pages (`MiRebuildLargePages`)
+/// moves pages of shared sections, and for each one walks every view of its
+/// section (`MiTrimSection`, `MiViewMayContainPage`). The title maps its 6.1
+/// GiB, one section, as about 100,000 views of one page, so each page moved
+/// costs a walk over all of them: measured as one worker thread busy 0.94 of
+/// a core all through the slow stretches, and idle otherwise (xperf with
+/// kernel symbols, RX 9070 XT, 32 GB). With sections of N MB a walk covers
+/// the views of one section only.
+///
+/// What it costs: a run of pages the title maps across two sections is
+/// two views; and the 32-bit heap of renderer port 1
+/// (`VICTORY_PORT_CONSTANTS`) is made one stretch of one section
+/// ([`arrange`]), so sections smaller than it (185 MB) leave it where it
+/// is, and it says so: 256 or more with that port.
+fn section_chunk(n: usize) -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_SECTION_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        mb.min(2048) * MIB / PAGE
+    });
+    if *PAGES == 0 { n } else { *PAGES }
+}
+
 /// Sections of `chunk` pages at most for `n` pages, in order; all or none.
 fn sections_of(n: usize, chunk: usize, in_place: bool) -> Option<Vec<Arc<Section>>> {
     let mut sections = Vec::new();
@@ -751,8 +777,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // when first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
     // With [`pool_in_place`]: sections of [`pool_chunk`] pages at most, each
-    // committed whole, which is what the host opens as a heap.
-    let chunk = if pool_in_place() { pool_chunk() } else { n };
+    // committed whole, which is what the host opens as a heap. Without it:
+    // sections of [`section_chunk`] pages.
+    let chunk = if pool_in_place() { pool_chunk() } else { section_chunk(n) };
     let Some(sections) = sections_of(n, chunk, pool_in_place()) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -1436,9 +1463,13 @@ static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// the times it found a page that was not fresh.
 static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The section each 32-bit reservation is made a stretch of ([`arrange`]),
+/// by the reservation's base.
+static ARRANGE_TARGETS: Mutex<Vec<(usize, std::sync::Weak<Section>)>> = Mutex::new(Vec::new());
+
 /// Before `pages` are mapped at `base`: if `base` lies in a 32-bit graphics
-/// reservation ([`LOW_RESERVATIONS`]) whose pages are all one section of
-/// the same size, the page numbers are given the slices of that section in
+/// reservation ([`LOW_RESERVATIONS`]) and one of its pages' sections is at
+/// least as big, the page numbers are given the slices of that section in
 /// the reservation's address order (each page at its offset in the
 /// reservation), so that the reservation becomes one stretch of the section
 /// and the GPU side can open it as one heap.
@@ -1459,25 +1490,37 @@ fn arrange(base: usize, pages: &[usize]) {
         return;
     };
     let mut table = page_table_mut();
-    let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
-        return;
-    };
-    if section.pages * PAGE < bytes
-        || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
-    {
+    // The section the reservation is to be a stretch of: chosen at its first
+    // call (that of its first page if big enough, else the first of its
+    // pages' that is), and kept for its other pieces. With sections of
+    // `VICTORY_SECTION_MB` the title's pages for it come from several.
+    let mut targets = ARRANGE_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    targets.retain(|(_, s)| s.strong_count() > 0);
+    let kept = targets.iter().find(|(at, _)| *at == first).and_then(|(_, s)| s.upgrade());
+    let chosen = kept.or_else(|| {
+        let big = pages
+            .iter()
+            .filter_map(|p| table.pages.get(p))
+            .map(|s| &s.section)
+            .find(|s| s.pages * PAGE >= bytes)
+            .cloned()?;
+        targets.push((first, Arc::downgrade(&big)));
+        Some(big)
+    });
+    drop(targets);
+    let Some(section) = chosen.filter(|s| s.pages * PAGE >= bytes) else {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
             tracing::warn!(
                 at = format_args!("{base:#x}"),
                 pages = pages.len(),
-                section_pages = section.pages,
                 reservation = bytes / PAGE,
-                "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
+                "renderer port 1: no section of the pages mapped into the 32-bit heap is as big as it: left where they are"
             );
         }
         return;
-    }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    };
+    let fresh = |s: &Section, index: usize| s.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
         .pages
@@ -1488,24 +1531,32 @@ fn arrange(base: usize, pages: &[usize]) {
     let mut moved = 0u64;
     for (i, number) in pages.iter().enumerate() {
         let want = (base - first) / PAGE + i;
-        let Some(have) = table.pages.get(number).map(|s| s.index) else {
+        let Some(have) = table.pages.get(number).cloned() else {
             continue;
         };
-        if have == want {
+        let same = Arc::ptr_eq(&have.section, &section);
+        if same && have.index == want {
             continue;
         }
-        if !fresh(have) || !fresh(want) {
+        if !fresh(&have.section, have.index) || !fresh(&section, want) {
             ARRANGED[1].fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        // The number that had the slice wanted gets this one's, of
+        // whichever section.
         if let Some(other) = owner.get(&want).copied()
             && let Some(slice) = table.pages.get_mut(&other)
         {
-            slice.index = have;
-            owner.insert(have, other);
+            *slice = have.clone();
+            if same {
+                owner.insert(have.index, other);
+            }
         }
         if let Some(slice) = table.pages.get_mut(number) {
-            slice.index = want;
+            *slice = Slice {
+                section: section.clone(),
+                index: want,
+            };
         }
         owner.insert(want, *number);
         moved += 1;
@@ -2512,6 +2563,10 @@ mod tests {
         let one = sections_of(5, 5, false).expect("a section");
         assert_eq!(one.len(), 1);
         assert!(!one[0].whole);
+        // `VICTORY_SECTION_MB`: chunks, still reserved.
+        let chunks = sections_of(5, 2, false).expect("sections");
+        assert_eq!(chunks.iter().map(|s| s.pages).collect::<Vec<_>>(), [2, 2, 1]);
+        assert!(chunks.iter().all(|s| !s.whole));
     }
 
     #[test]
@@ -2538,6 +2593,37 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// `VICTORY_SECTION_MB`: the heap's pages from two sections, the first
+    /// too small, all made one stretch of the one big enough.
+    #[test]
+    fn the_32_bit_heap_is_gathered_into_one_section() {
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null());
+        let (small, big) = (allocate(2), allocate(4));
+        let heap = [small[0], small[1], big[0], big[1]];
+        let slice = |number: usize| page_table().pages.get(&number).cloned().expect("known page");
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        arrange(at(2) as usize, &heap[2..]);
+        assert_eq!(XMemMapPhysicalPages(at(2), 2, heap[2..].as_ptr()), at(2));
+        arrange(base as usize, &heap[..2]);
+        assert_eq!(XMemMapPhysicalPages(base, 2, heap.as_ptr()), base);
+        let big_section = slice(heap[0]).section;
+        assert_eq!(big_section.pages, 4);
+        for (i, number) in heap.into_iter().enumerate() {
+            let s = slice(number);
+            assert!(Arc::ptr_eq(&s.section, &big_section), "page {i} in the big section");
+            assert_eq!(s.index, i);
+        }
+        // The pages that gave theirs up hold the small section's slices.
+        assert!(!Arc::ptr_eq(&slice(big[2]).section, &big_section));
+        assert!(!Arc::ptr_eq(&slice(big[3]).section, &big_section));
+        // SAFETY: mapped read-write.
+        unsafe { at(3).cast::<u32>().write(7) };
+        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(2, small.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(4, big.as_ptr()), 1);
     }
 
     #[test]

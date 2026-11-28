@@ -671,6 +671,133 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     }
 }
 
+/// `VICTORY_BVH_NO_HIT` and `VICTORY_BVH_MISS` are on only when set to 1, and never while
+/// `VICTORY_BVH_BUILDER=1` (the structures are real then) (VIctory-NVIDIA ac24e23, 0721b91).
+#[test]
+fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {
+    use std::ffi::OsStr;
+    let s = OsStr::new;
+    for rule in [super::bvh_no_hit_for, super::bvh_miss_for] {
+        assert!(!rule(None, None));
+        assert!(!rule(None, Some(s("0"))));
+        assert!(!rule(Some(s("0")), None));
+        assert!(!rule(Some(s("0")), Some(s("0"))));
+        assert!(rule(Some(s("1")), None));
+        assert!(rule(Some(s("1")), Some(s("0"))));
+        assert!(!rule(None, Some(s("1"))));
+        assert!(!rule(Some(s("1")), Some(s("1"))));
+        assert!(!rule(Some(s("0")), Some(s("1"))));
+    }
+}
+
+/// With `VICTORY_BVH_NO_HIT=1` a node test lowers and validates with no `SLOT_MEMORY` load
+/// and no `SLOT_FAULTS` write, and on the card and WARP (each skipped when absent) gives a box
+/// no child and anything else the triangle miss, leaving the masked-out threads' registers as
+/// they were, with no memory directory bound. With `VICTORY_BVH_MISS=1` it lowers too and
+/// differs from the full walk (VIctory-NVIDIA ac24e23, 0721b91).
+#[test]
+fn a_node_test_that_answers_no_hit_reads_nothing_on_hardware_and_warp() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::lower::intersect::TEST_NO_HIT.set(false);
+            super::lower::intersect::TEST_MISS.set(false);
+        }
+    }
+    for wide in [true, false] {
+        let reset = Reset;
+        super::lower::intersect::TEST_NO_HIT.set(true);
+        let (shader, _) = build(wide, WHOLE).expect("lowers with no_hit");
+        let (table_shader, _) = build(wide, Descriptor::Table).expect("table lowers with no_hit");
+        super::lower::intersect::TEST_NO_HIT.set(false);
+        super::lower::intersect::TEST_MISS.set(true);
+        let (missed, _) = build(wide, WHOLE).expect("lowers with miss");
+        drop(reset);
+
+        assert!(
+            !shader.root_srvs.contains(&super::SLOT_MEMORY),
+            "wide={wide}: no_hit must emit no SLOT_MEMORY load"
+        );
+        assert!(
+            !shader.root_uavs.contains(&super::SLOT_FAULTS),
+            "wide={wide}: no_hit must emit no SLOT_FAULTS write"
+        );
+        assert!(
+            !table_shader.root_srvs.contains(&super::SLOT_MEMORY),
+            "wide={wide}: table no_hit must emit no SLOT_MEMORY load"
+        );
+        let (full, _) = build(wide, WHOLE).expect("lowers through the directory");
+        assert!(full.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(full.root_uavs.contains(&super::SLOT_FAULTS));
+        assert_ne!(missed.dxil, full.dxil, "wide={wide}: miss changes the node test");
+
+        let mut data = vec![0u32; (THREADS * RECORD / 4) as usize];
+        for t in 0..THREADS as usize {
+            let base = t * (RECORD / 4) as usize;
+            let active = t < 16;
+            let kind = (t % 8) as u32;
+            let ptr_lo = ((t as u32 + 1) << 6) | kind;
+            let ptr_hi = if wide { 0x12u32 } else { 0 };
+            data[base] = ptr_lo;
+            data[base + 1] = ptr_hi;
+            data[base + 2] = 100.0f32.to_bits();
+            data[base + 6] = 1.0f32.to_bits();
+            data[base + 9] = 1.0f32.to_bits();
+            data[base + 12] = u32::from(active);
+        }
+
+        let miss = bvh::MISS.map(f32::to_bits);
+        let none = [bvh::NONE; 4];
+
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: compute_pipeline failed: {e}"));
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(4 * THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: dispatch failed: {e}"));
+
+            for t in 0..THREADS as usize {
+                let got = &out[0][4 * t..4 * t + 4];
+                let want = if t >= 16 {
+                    BEFORE
+                } else if matches!(t % 8, 4 | 5) {
+                    none
+                } else {
+                    miss
+                };
+                assert_eq!(
+                    got, want,
+                    "{label} wide={wide} thread {t} (kind={}): got {got:x?} want {want:x?}",
+                    t % 8
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two

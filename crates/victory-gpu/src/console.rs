@@ -13,6 +13,15 @@ pub enum Console {
 }
 
 impl Console {
+    /// The GPU's pipes and packers, which the addresses of the XOR swizzle
+    /// modes depend on (VIctory-NVIDIA d802607).
+    pub fn pipes(self) -> victory_formats::texture::PipeConfig {
+        match self {
+            Console::SeriesX => victory_formats::texture::PipeConfig::Pipes32Packers8,
+            Console::SeriesS => victory_formats::texture::PipeConfig::Pipes8Packers4,
+        }
+    }
+
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
     /// advanced configuration; Series S as the GDK's "Title guarantees"
     /// give it since March 2024: 8,572 MiB, 8,032 of them GPU-optimal (it

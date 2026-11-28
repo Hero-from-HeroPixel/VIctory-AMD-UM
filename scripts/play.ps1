@@ -44,7 +44,27 @@ if ($Safe) {
     # 100,000 views. 256 or more: the 185 MB heap of port 1 must fit in one. To go back:
     # -More @{VICTORY_SECTION_MB='0'}
     $settings.VICTORY_SECTION_MB = '256'
+    # Memory, measured 2026-11-28 (run "lean", 7 minutes; scripts\test-runs.ps1): private bytes at
+    # most 26.6 GB where the run with none of these had 29.5, the textures' blocks 3.9 GB where
+    # they were 6.4, no error and no lost device. Each also ran alone.
+    # - Host copies of textures whose title memory is no longer mapped go after a second while
+    #   the PC is short of memory (16,400 of them, 2.3 GB, in that run).
+    # - Texture blocks of 8 MiB, new textures placed in the fullest: a block that empties is
+    #   given back (80 were), where one of 64 MiB almost never empties.
+    # - Small textures at multiples of 4 KiB in their block: 54,000 of them held 3.5 GB in
+    #   pieces of 64 KiB and hold 0.9 GB so. This one was off since two lost devices on
+    #   2026-11-25; 11 minutes in two runs without one since. If the card is lost
+    #   ("host GPU device removed"), take it out first.
+    # To go back: -More @{VICTORY_HOST_TEXTURE_SWEEP='0'; VICTORY_TEXTURE_BLOCK_MB='64';
+    # VICTORY_TEXTURE_PLACE='first'; VICTORY_POOL_SMALL='0'}
+    $settings.VICTORY_HOST_TEXTURE_SWEEP = '1'; $settings.VICTORY_TEXTURE_BLOCK_MB = '8'
+    $settings.VICTORY_TEXTURE_PLACE = 'fullest'; $settings.VICTORY_POOL_SMALL = '1'
 }
+# Without the ray-tracing structure builder the title's rays walked structures that were never
+# built, and the screen probes turned what they found into violet light: purple plants, bluish
+# blotches in shade. Now such rays miss (seen 2026-11-28: "plants look good, rooms are good too").
+# Not with -Safe, and it does nothing with -RayTracing. To go back: -More @{VICTORY_BVH_MISS='0'}
+if (-not $RayTracing -and -not $Safe) { $settings.VICTORY_BVH_MISS = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_AMBIENT_RT = '0.7,1.5' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 if ($FrameGen) {

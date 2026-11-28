@@ -1,0 +1,221 @@
+# The runs that check a build with the game before it goes to main: one after another, each with
+# its settings, what to do in it, and its log. Read the logs with scripts\check-runs.ps1.
+#   scripts\test-runs.ps1 -Exe <path of your own copy's executable>            all runs, in order
+#   scripts\test-runs.ps1 -Exe <path> -Run defaults,filephys                   only these
+#   scripts\test-runs.ps1 -Exe <path> -Run next                                the runs that follow the first round
+#   scripts\test-runs.ps1 -List                                                what the runs are
+# Before each run it says what to do and waits for Enter (s skips the run, q ends). Close the game
+# by its window when the run's time is up; the script then asks what you saw (one line, kept
+# beside the log) and goes on to the next run.
+# -Out      where the logs go (target\runs)
+# -NoAsk    no questions: each run starts at once and nothing is asked after it
+# -Quiet    the console shows warnings, errors and the frame lines only (the log has every line)
+# -Build    diag (the default, with the memory and A/B lines the checks read) or release
+# Do not build or run tests while a run is going: on 32 GB the compiler takes the commit the
+# title needs and the run ends ("The paging file is too small").
+param(
+    [string]$Exe,
+    [string[]]$Run = @('all'),
+    [switch]$List,
+    [string]$Out,
+    [switch]$Quiet,
+    [switch]$NoAsk,
+    [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    # (For trying the script itself: another script in play.ps1's place.)
+    [string]$Play
+)
+
+# The runs. `Gate`: its checks must pass before the build goes to main (it is what everyone runs,
+# with nothing set). The others each turn ONE new thing on: a fault in one of them is that
+# switch's, and the switch stays off.
+$runs = @(
+    @{ Name = 'warmup'; Gate = $true; Minutes = 0
+       More = @{ VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0' }
+       About = 'The first start of this build: every shader is translated again and every pipeline made anew.'
+       Do = 'Load your save and stand still until the picture is whole and steady (the frame line''s "being made" is 0); it can take many minutes. Then walk for a minute and close the game. No frame time of this run counts.'
+       Look = 'Does it start, load and show a whole picture.' }
+    @{ Name = 'defaults'; Gate = $true; Minutes = 10
+       More = @{}
+       About = 'Nothing set: what goes to main. The translator fixes, the texture-barrier fix, the slot fixes and the new log lines are all in this run.'
+       Do = 'The usual route: a minute standing where you load, then walking, then a drive past traffic; go to the sea or a shore once (the ocean''s read-back) and indoors once.'
+       Look = 'Anything wrong that was right before: vehicles (paint, panels), textures black or wrong, flicker, the water, faces and clothes, the HUD.' }
+    @{ Name = 'filephys'; Minutes = 10
+       More = @{ VICTORY_FILE_PHYSICAL = '1' }
+       About = 'The title''s physical memory in temporary files instead of the page file (about 6 GB off the commit limit). Needs about 7 GB free in %TEMP%.'
+       Do = 'The usual route, as in "defaults".'
+       Look = 'Hitches or long stalls (the disk is written), textures arriving late, anything black.' }
+    @{ Name = 'blocks'; Minutes = 10
+       More = @{ VICTORY_TEXTURE_BLOCK_MB = '8'; VICTORY_TEXTURE_PLACE = 'fullest' }
+       About = 'Texture blocks of 8 MiB that drain. This died 9 s after the start before the barrier fix.'
+       Do = 'The usual route with a drive: streaming is what fills and empties blocks.'
+       Look = 'Does it start at all; textures black for a frame; a crash.' }
+    @{ Name = 'bvhmiss'; Minutes = 5
+       More = @{ VICTORY_BVH_MISS = '1' }
+       About = 'With the ray-tracing builder off, rays miss instead of walking unbuilt memory. Some shaders are translated once more.'
+       Do = 'Go where plants looked purple or shade had bluish blotches; then one dim room.'
+       Look = 'Plants and shade: green and even, or as before? Dim rooms: darker than before?' }
+    @{ Name = 'sweep'; Minutes = 10
+       More = @{ VICTORY_HOST_TEXTURE_SWEEP = '1'; VICTORY_POOL_STATS = '1' }
+       About = 'Copies of textures whose title memory is no longer mapped are let go after a second; and the count of small textures.'
+       Do = 'The usual route with a drive, and turn back the way you came once (textures needed again).'
+       Look = 'Textures that come back late or black after turning back.' }
+    @{ Name = 'slab'; Minutes = 5
+       More = @{ VICTORY_DYNAMIC_SLAB = '128' }
+       About = 'A list takes its descriptor slots 128 at a time.'
+       Do = 'The usual route with the busiest place you know (most draws).'
+       Look = 'Objects missing or flickering in busy scenes.' }
+    @{ Name = 'chunk'; Minutes = 4
+       More = @{ VICTORY_AB = '20,VICTORY_WIDE_CHUNK'; VICTORY_WIDE_CHUNK = '16' }
+       About = 'A/B, 20 s phases: refreshes handed to the helper threads 16 at a time.'
+       Do = 'STAND STILL outdoors in a busy place for the whole run, camera still. Do not move: the phases are compared.'
+       Look = 'Flicker that comes and goes every 20 s.' }
+    @{ Name = 'holdpages'; Minutes = 4
+       More = @{ VICTORY_AB = '20,VICTORY_ASK_HOLD_PAGES'; VICTORY_CRITICAL_PATH = '1' }
+       About = 'A/B, 20 s phases: the write watch''s askings hold only their pages.'
+       Do = 'STAND STILL in the same place as in "chunk" for the whole run.'
+       Look = 'Flicker or wrong geometry that comes and goes every 20 s.' }
+    @{ Name = 'askfirst'; Minutes = 6
+       More = @{ VICTORY_AB = '20,VICTORY_ASK_FIRST'; VICTORY_ASK_HOLD_PAGES = '1'; VICTORY_CRITICAL_PATH = '1' }
+       About = 'A/B, 20 s phases: the asking begun early on a thread of its own.'
+       Do = 'STAND STILL in the same place for 3 minutes, then walk the same short stretch back and forth for 3.'
+       Look = 'Flicker, stale or wrong geometry in the on phases: if any, this switch is dropped.' }
+    @{ Name = 'framegen'; Minutes = 3; FrameGen = $true
+       More = @{ VICTORY_PANEL = '1' }
+       About = 'Frame generation, as before, with the panel (F3): its badge says "X2 FG" while frames are generated.'
+       Do = 'Walk and turn the camera; open the map or the phone once.'
+       Look = 'The panel''s badge; the HUD and the panel sharp or smeared; anything new against the last -FrameGen run.' }
+    @{ Name = 'kbm'; Minutes = 3
+       More = @{ VICTORY_KBM_PC = '1' }
+       About = 'Keyboard and mouse as the pad: W A S D, F2 or ~ locks the mouse for looking, Esc or P frees it; left button fire, right button aim.'
+       Do = 'Unplug or leave the pad alone. Walk with the keys, lock the mouse and look around, open the pause menu and come back.'
+       Look = 'Does looking work and stop when unlocked; does the cursor hide and come back.' }
+    @{ Name = 'tearing'; Minutes = 2
+       More = @{ VICTORY_ALLOW_TEARING = '1'; VICTORY_VSYNC = '0' }
+       About = 'Presents that may tear (for displays with variable refresh).'
+       Do = 'Walk and turn the camera; change between windowed and full screen once if you use that.'
+       Look = 'A picture at all after the change of window; tearing is expected.' }
+    # The two below are not part of "all": they look for a flicker of the whole picture. Every
+    # frame is read back and compared with its neighbours (slower), and the pictures around a
+    # frame that differs from both in a quarter of its blocks or more are saved.
+    @{ Name = 'flicker'; Minutes = 8; Extra = $true
+       More = @{ VICTORY_POP_WATCH = '60-900'; VICTORY_POP_MIN_BLIPS = '220'; VICTORY_POP_FOLDER = '{out}\flicker-pictures' }
+       About = 'This build with nothing else set, every frame compared with its neighbours: catches the split-second flicker of the whole picture.'
+       Do = 'Go where you saw the flicker and STAND STILL with the camera still (a moving camera hides it from the comparison). Stay several minutes; note the clock time when you see one.'
+       Look = 'Each flicker you see: say how many and roughly when.' }
+    @{ Name = 'flicker-main'; Minutes = 8; Extra = $true; Worktree = '.claude\worktrees\main-check'
+       More = @{ VICTORY_POP_WATCH = '60-900'; VICTORY_POP_FOLDER = '{out}\flicker-main-pictures' }
+       About = 'The same with the build of main from before this work (its own executable and its older shader cache): does main flicker too?'
+       Do = 'The same place and the same standing still as in "flicker", as long.'
+       Look = 'Each flicker you see: say how many and roughly when.' }
+    # The runs after the first round (-Run next), for memory first: each builds on a trial that
+    # passed. Compare their private bytes and "left to commit" with "defaults".
+    @{ Name = 'small'; Minutes = 10; Extra = $true; Next = $true
+       More = @{ VICTORY_POOL_SMALL = '1'; VICTORY_POOL_STATS = '1' }
+       About = 'Small textures at multiples of 4 KiB in their blocks: by the count of the first round they hold 3.5 GB and would hold 0.9. Off since two lost devices on 2026-11-25; the likely cause was fixed since.'
+       Do = 'The usual route with a drive: streaming makes and frees small textures. If the picture freezes and the game ends, that is the answer too.'
+       Look = 'A crash or a freeze; small textures wrong (signs, decals, clothes, faces).' }
+    @{ Name = 'sweepblocks'; Minutes = 10; Extra = $true; Next = $true
+       More = @{ VICTORY_HOST_TEXTURE_SWEEP = '1'; VICTORY_TEXTURE_BLOCK_MB = '8'; VICTORY_TEXTURE_PLACE = 'fullest' }
+       About = 'The two memory trials that passed, together: dead copies let go AND blocks small enough to empty, so that what is let go comes back as commit.'
+       Do = 'The usual route with a drive, and turn back the way you came once.'
+       Look = 'Textures late or black after turning back; a crash.' }
+    @{ Name = 'lean'; Minutes = 15; Extra = $true; Next = $true
+       More = @{ VICTORY_HOST_TEXTURE_SWEEP = '1'; VICTORY_TEXTURE_BLOCK_MB = '8'; VICTORY_TEXTURE_PLACE = 'fullest'; VICTORY_POOL_SMALL = '1'; VICTORY_POOL_STATS = '1'; VICTORY_BVH_MISS = '1' }
+       About = 'Everything that passed, together, for longer: the candidate for the next defaults. Run it only if "small" and "sweepblocks" both went well.'
+       Do = 'The usual route, 15 minutes, with a drive, the shore and a room.'
+       Look = 'Anything wrong at all: this is what would become the default.' }
+    @{ Name = 'vsync'; Minutes = 5; Extra = $true; Next = $true
+       More = @{ VICTORY_VSYNC = '1' }
+       About = 'Every present waits for the display''s refresh: does the split-second flicker of the whole picture go away? (It is in main too, and not in the frames we render.)'
+       Do = 'Stand where you saw the flicker, camera still, as in the "flicker" run.'
+       Look = 'Flickers: fewer, none, or as before. Also say what the display is and whether FreeSync / variable refresh is on.' }
+)
+
+if ($List) {
+    foreach ($r in $runs) {
+        $set = if ($r.More.Count) { ($r.More.Keys | Sort-Object | ForEach-Object { "$_=$($r.More[$_])" }) -join ' ' } else { '(nothing set)' }
+        $kind = if ($r.Gate) { 'GATE ' } elseif ($r.Next) { 'next ' } elseif ($r.Extra) { 'extra' } else { 'trial' }
+        $time = if ($r.Minutes) { "$($r.Minutes) min" } else { 'as long as it takes' }
+        $flag = if ($r.FrameGen) { ' -FrameGen' } else { '' }
+        "{0,-10} {1}  {2,-19} {3}{4}" -f $r.Name, $kind, $time, $set, $flag
+        "           $($r.About)"
+    }
+    return
+}
+if (-not $Exe) { Write-Host 'Give the title''s executable: -Exe <path>. -List shows the runs.'; exit 1 }
+if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $Play) { $Play = Join-Path $PSScriptRoot 'play.ps1' }
+if (-not $Out) { $Out = Join-Path $root 'target\runs' }
+New-Item -ItemType Directory -Force $Out | Out-Null
+$names = $runs | ForEach-Object { $_.Name }
+$wanted = if ($Run -contains 'all') { $runs | Where-Object { -not $_.Extra } | ForEach-Object { $_.Name } }
+    elseif ($Run -contains 'next') { $runs | Where-Object { $_.Next } | ForEach-Object { $_.Name } }
+    else { $Run }
+$unknown = $wanted | Where-Object { $_ -notin $names }
+if ($unknown) { Write-Host "No run named $($unknown -join ', '). The runs: $($names -join ', ')."; exit 1 }
+
+# What is run: the commit, what is changed on top of it, and the executable's time.
+$commit = (& git -C $root rev-parse --short HEAD 2>$null)
+$branch = (& git -C $root rev-parse --abbrev-ref HEAD 2>$null)
+$changed = @(& git -C $root status --porcelain 2>$null).Count
+$victory = Join-Path $root "target\$Build\victory.exe"
+$built = if (Test-Path $victory) { (Get-Item $victory).LastWriteTime.ToString('yyyy-MM-dd HH:mm') } else { 'missing' }
+$colour = [regex]'\x1b\[[0-9;]*m'
+$shown = [regex]' (WARN|ERROR) |fps, [\d.]+ ms/frame|frame times:|A/B phase|host GPU'
+
+foreach ($r in $runs | Where-Object { $_.Name -in $wanted }) {
+    $busy = @(Get-Process cargo, rustc -ErrorAction SilentlyContinue)
+    Write-Host ''
+    Write-Host ("=== {0} ({1}) ===" -f $r.Name, $(if ($r.Gate) { 'gate' } else { 'trial' })) -ForegroundColor Cyan
+    Write-Host $r.About
+    $set = if ($r.More.Count) { ($r.More.Keys | Sort-Object | ForEach-Object { "$_=$($r.More[$_])" }) -join ' ' } else { '(nothing set)' }
+    Write-Host "Settings: $set$(if ($r.FrameGen) { ' -FrameGen' })"
+    Write-Host "Do:       $($r.Do)"
+    Write-Host "Look at:  $($r.Look)"
+    Write-Host ("Time:     {0}" -f $(if ($r.Minutes) { "about $($r.Minutes) minutes, then close the game by its window" } else { 'as long as it takes, then close the game by its window' }))
+    if ($busy) { Write-Host 'A build is running (cargo or rustc): wait for it to end, it takes the memory the title needs.' -ForegroundColor Yellow }
+    $answer = if ($NoAsk) { '' } else { Read-Host 'Enter to start, s to skip this run, q to stop here' }
+    if ($answer -eq 'q') { break }
+    if ($answer -eq 's') { continue }
+
+    $log = Join-Path $Out "$($r.Name).log"
+    $writer = New-Object System.IO.StreamWriter($log, $false, (New-Object System.Text.UTF8Encoding($false)))
+    $began = Get-Date
+    $writer.WriteLine("# run $($r.Name); settings: $set$(if ($r.FrameGen) { ' -FrameGen' }); build $Build of $built; branch $branch at $commit with $changed files changed; started $($began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
+    # (`{out}` in a setting: the folder of the logs. A folder named there is made.)
+    $more = @{}
+    foreach ($k in $r.More.Keys) { $more[$k] = $r.More[$k].Replace('{out}', $Out) }
+    if ($more.VICTORY_POP_FOLDER) { New-Item -ItemType Directory -Force $more.VICTORY_POP_FOLDER | Out-Null }
+    $switches = @{ Exe = $Exe; More = $more; Build = $Build }
+    # A run of another build: that worktree's own play.ps1 and executable.
+    $play = $Play
+    if ($r.Worktree) {
+        $play = Join-Path $root (Join-Path $r.Worktree 'scripts\play.ps1')
+        if (-not (Test-Path (Join-Path $root (Join-Path $r.Worktree "target\$Build\victory.exe")))) {
+            $writer.Close(); Write-Host "No build in $($r.Worktree): this run is left out." -ForegroundColor Yellow; continue
+        }
+    }
+    if ($r.FrameGen) { $switches.FrameGen = $true }
+    try {
+        # Every line of the layer as it wrote it: one record a line, without the console's wrapping
+        # and colour codes (what `Tee-Object` kept), in UTF-8.
+        & $play @switches *>&1 | ForEach-Object {
+            $line = $colour.Replace("$_", '')
+            $writer.WriteLine($line)
+            if (-not $Quiet -or $shown.IsMatch($line)) { $line }
+        }
+    } finally {
+        $took = (Get-Date) - $began
+        $writer.WriteLine("# run $($r.Name) ended after $([int]$took.TotalSeconds) s")
+        $writer.Close()
+    }
+    Write-Host ("The run took {0:0.0} minutes; its log: {1}" -f $took.TotalMinutes, $log)
+    if ($NoAsk) { continue }
+    $note = Read-Host 'What did you see? (one line; with the time by the clock if something was wrong; Enter for nothing wrong)'
+    if (-not $note) { $note = 'nothing wrong seen' }
+    Set-Content -Path (Join-Path $Out "$($r.Name).notes.txt") -Value $note -Encoding utf8
+}
+Write-Host ''
+$where = if ($Out -ne (Join-Path $root 'target\runs')) { ' -Dir "' + $Out + '"' } else { '' }
+Write-Host ('Done. Read the runs with: scripts\check-runs.ps1' + $where)

@@ -216,6 +216,7 @@ impl PacingTuning {
 /// Whether the proxy's threads wait on fence events instead of spinning
 /// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured; A/B-able).
 fn fence_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_FG_FENCE_WAIT") {
         return on;
     }
@@ -500,6 +501,13 @@ pub(crate) fn keep_before_ui(device: &ID3D12Device, list: &HostList, target: &ID
         return;
     }
     let size = [desc.Width as u32, desc.Height];
+    // Only a target of the size presented: a layer laid over a smaller
+    // target made the texture anew at every such draw, and the frame's own
+    // copy with it.
+    let shown = [0, 1].map(|i| DISPLAY[i].load(Ordering::Relaxed));
+    if shown != [0; 2] && shown != size {
+        return;
+    }
     let mut kept = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner());
     if kept.as_ref().is_none_or(|k| k.size != size) {
         let Some(texture) = hudless_texture(device, size) else { return };
@@ -533,6 +541,14 @@ pub(crate) fn keep_before_ui(device: &ID3D12Device, list: &HostList, target: &ID
 /// armed it): the title's UI layer then goes to the proxy swap chain
 /// ([`keep_ui_layer`]) instead of being drawn into the frame.
 static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Frames are being generated for the presents now (for the panel).
+pub(crate) fn active() -> bool {
+    ARMED.load(Ordering::Relaxed)
+}
+
+/// The size last presented at ([`Presentation::keep_hudless`]); 0 before.
+static DISPLAY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// Whether the proxy was last told to wait on fence events ([`fence_waits`]).
 static PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -922,6 +938,8 @@ impl Presentation {
     pub(crate) fn keep_hudless(&mut self, device: &ID3D12Device, list: &HostList, back: &ID3D12Resource, size: [u32; 2]) {
         use crate::host::transition;
         self.hudless_kept = false;
+        DISPLAY[0].store(size[0], Ordering::Relaxed);
+        DISPLAY[1].store(size[1], Ordering::Relaxed);
         let reuse = self.hudless.as_ref().is_some_and(|(_, s)| *s == size);
         if !reuse {
             self.hudless = hudless_texture(device, size).map(|t| (t, size));
@@ -973,6 +991,7 @@ impl Presentation {
         }
         // `VICTORY_AB=<s>,VICTORY_FIDELITYFX_FRAMEGEN`: generation off in
         // the A phases (the proxy still presents), for its cost in one run.
+        #[cfg(feature = "diagnostics")]
         if crate::ab::pick("VICTORY_FIDELITYFX_FRAMEGEN") == Some(false) {
             let _ = take_inputs();
             self.disable(chain);

@@ -405,9 +405,7 @@ impl CpuMeter {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
             for (&(pi, pt), &(ni, nt)) in self.prev.iter().zip(&now) {
-                let dt = (nt - pt).max(1) as f32;
-                let di = (ni - pi).clamp(0, nt - pt) as f32;
-                let busy = ((1.0 - di / dt) * 100.0).clamp(0.0, 100.0);
+                let busy = busy_percent((pi, pt), (ni, nt));
                 self.cores_pct.push(busy);
                 sum += busy;
             }
@@ -517,6 +515,16 @@ fn trunc(s: &str, max: usize) -> String {
     if s.len() <= max { s.to_owned() } else { s[..max].to_owned() }
 }
 
+/// How busy a core was between two looks at its (idle, total) times, in
+/// percent. The span is at least 1: on a hybrid Intel CPU (an i5-13500, from
+/// MTrv0/VIctory-AMD-UM#1) a core's total can go back between two looks,
+/// and `clamp(0, negative)` panicked at the first frame of the panel.
+fn busy_percent((idle_then, total_then): (i64, i64), (idle_now, total_now): (i64, i64)) -> f32 {
+    let span = total_now.saturating_sub(total_then).max(1);
+    let idle = idle_now.saturating_sub(idle_then).clamp(0, span);
+    ((1.0 - idle as f32 / span as f32) * 100.0).clamp(0.0, 100.0)
+}
+
 /// Paints the full colour HUD canvas.
 fn paint_hud(s: &Snapshot) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
@@ -526,7 +534,9 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     let fps_str = format!("{:.0} FPS", s.fps.round());
     c.text(14, 12, 4, fps_color(s.fps), &fps_str);
     // Subtle FPS decimal & ms badge on the right of the header.
-    let badge = format!("{:.1} FPS", s.fps);
+    // (With frame generation the proxy shows one generated frame for each
+    // of these: said, not counted in.)
+    let badge = if crate::framegen::active() { format!("{:.1} FPS X2 FG", s.fps) } else { format!("{:.1} FPS", s.fps) };
     c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
 
     // 2. Resolution | draws | GPU ms.
@@ -883,7 +893,6 @@ impl Panel {
             buffers.write(snap);
         }
         let (w, h) = size(scale);
-        #[cfg(feature = "diagnostics")]
         let host_list = list;
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
@@ -937,7 +946,6 @@ impl Panel {
             // With frame generation the title's UI layer is laid over every
             // frame shown, after this (its black bars in a cutscene hid the
             // top of the box): the box goes onto that layer too.
-            #[cfg(feature = "diagnostics")]
             if format == DXGI_FORMAT_R8G8B8A8_UNORM
                 && let Some((layer, read)) = crate::framegen::ui_layer_ahead([width, height])
             {
@@ -959,6 +967,22 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A core's times between two looks give its busy share; a total that
+    /// stood still or went back (hybrid CPUs) gives a share, not a panic.
+    #[test]
+    fn a_cores_busy_share_survives_times_that_go_back() {
+        assert_eq!(busy_percent((0, 0), (25, 100)), 75.0);
+        assert_eq!(busy_percent((10, 100), (110, 200)), 0.0);
+        assert_eq!(busy_percent((10, 100), (10, 200)), 100.0);
+        // More idle than time passed: no less than nothing busy.
+        assert_eq!(busy_percent((0, 0), (150, 100)), 0.0);
+        // The total stood still, went back, and the idle time went back.
+        assert_eq!(busy_percent((5, 100), (5, 100)), 100.0);
+        assert_eq!(busy_percent((5, 100), (9, 60)), 0.0);
+        assert_eq!(busy_percent((50, 100), (40, 200)), 100.0);
+        assert_eq!(busy_percent((0, i64::MAX), (0, i64::MIN)), 100.0);
+    }
 
     /// Every character the HUD uses has its own picture, and no two look alike.
     #[test]

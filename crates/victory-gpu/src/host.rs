@@ -2654,11 +2654,14 @@ fn late_exact() -> bool {
 /// idle host objects go (it needs nothing in the air).
 /// Frame generation's presents sent ahead as others are: under Wine
 /// unless `VICTORY_FG_SENT_AHEAD=0` (`=1` elsewhere), or as an A/B switch;
-/// diagnostics.
-#[cfg(feature = "diagnostics")]
+/// with diagnostics).
 fn framegen_sent_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::ab::pick("VICTORY_FG_SENT_AHEAD").unwrap_or_else(|| {
+    #[cfg(feature = "diagnostics")]
+    let picked = crate::ab::pick("VICTORY_FG_SENT_AHEAD");
+    #[cfg(not(feature = "diagnostics"))]
+    let picked = None;
+    picked.unwrap_or_else(|| {
         *ON.get_or_init(|| match std::env::var("VICTORY_FG_SENT_AHEAD").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
@@ -2796,6 +2799,57 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
     pieces.sort_unstable();
     pieces.dedup();
     pieces
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::{frame_spread, present_plan};
+
+    /// The spread of frame times: an even run and a stuttering one of the
+    /// same mean are told apart, and one frame is its own spread.
+    #[test]
+    fn the_spread_tells_stutter_from_an_even_run() {
+        assert_eq!(frame_spread(&mut []), None);
+        assert_eq!(frame_spread(&mut [33.0]), Some(([33.0; 4], [0, 0])));
+        let mut even = [50.0f32; 100];
+        assert_eq!(frame_spread(&mut even), Some(([50.0; 4], [0, 0])));
+        // The same mean: 3 frames in 4 at 30 ms, the fourth at 110.
+        let mut stutter: Vec<f32> = (0..100).map(|i| if i % 4 == 3 { 110.0 } else { 30.0 }).collect();
+        assert_eq!(stutter.iter().sum::<f32>() / 100.0, 50.0);
+        assert_eq!(frame_spread(&mut stutter), Some(([30.0, 110.0, 110.0, 110.0], [25, 25])));
+        // One long frame in a hundred shows in the longest and the counts,
+        // not in the median; exactly 50 and 100 ms are not "over".
+        let mut one: Vec<f32> = (0..100).map(|i| if i == 40 { 400.0 } else if i == 41 { 100.0 } else { 50.0 }).collect();
+        assert_eq!(frame_spread(&mut one), Some(([50.0, 50.0, 100.0, 400.0], [2, 1])));
+        // Given in any order.
+        assert_eq!(frame_spread(&mut [90.0, 10.0, 60.0]), Some(([60.0, 90.0, 90.0, 90.0], [2, 0])));
+    }
+
+    #[test]
+    fn unset_a_present_is_as_before() {
+        assert_eq!(present_plan(None, false, false), (0, false));
+        assert_eq!(present_plan(None, true, false), (1, false), "generated frames are paced against the display");
+    }
+
+    #[test]
+    fn a_present_tears_only_at_interval_0_on_a_chain_that_takes_it() {
+        // `VICTORY_ALLOW_TEARING=1` taken: also for generated frames.
+        assert_eq!(present_plan(None, false, true), (0, true));
+        assert_eq!(present_plan(None, true, true), (0, true));
+        // `VICTORY_VSYNC=1` wins over tearing; `=0` without it does not tear.
+        assert_eq!(present_plan(Some(true), false, true), (1, false));
+        assert_eq!(present_plan(Some(true), true, true), (1, false));
+        assert_eq!(present_plan(Some(false), true, false), (0, false));
+        assert_eq!(present_plan(Some(false), true, true), (0, true));
+        for asked in [None, Some(false), Some(true)] {
+            for generated in [false, true] {
+                for tearing in [false, true] {
+                    let (interval, tear) = present_plan(asked, generated, tearing);
+                    assert!(!tear || (interval == 0 && tearing), "{asked:?} {generated} {tearing}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3029,6 +3083,36 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     };
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
+
+/// Landings of flights begun since the start, on the relay's thread or in
+/// [`Host::settle`] (counted where `Line::settling` is set, under the
+/// line's lock). With `VICTORY_ASK_FIRST` (`crate::watch::first`) a
+/// submission's asking begun early is made again whole if one began, or one
+/// was under way, since: what a landing puts in title memory, an asking made
+/// before it did not see, and one made where the asking stood today would.
+static LANDINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`LANDINGS`], and whether one is under way now.
+fn landings_now() -> (u64, bool) {
+    let line = line();
+    (LANDINGS.load(Ordering::Relaxed), line.settling)
+}
+
+/// With `VICTORY_ASK_FIRST`: whether the asking begun when the submission
+/// had the lock (the landings then: `begun`, [`landings_now`]) is made again
+/// whole where it was made before (the landings `now`): flights were waited
+/// for or settled meanwhile (`settled`), or a landing was under way at
+/// either moment or began between them. Else only what it does not hold is
+/// asked there ([`crate::watch::ask_more`]).
+fn first_made_again(settled: bool, begun: (u64, bool), now: (u64, bool)) -> bool {
+    settled || begun.1 || now.1 || begun.0 != now.0
+}
+
+/// Since the last frame line, with `VICTORY_ASK_FIRST`: submissions whose
+/// asking was begun when they had the lock; those that made it again whole
+/// ([`first_made_again`]); and those that asked for more where it was made
+/// before (VIctory-NVIDIA edbf86e).
+static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
@@ -3761,6 +3845,7 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or(0));
                 }
                 line.settling = true;
+                LANDINGS.fetch_add(1, Ordering::Relaxed);
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
                     .iter()
@@ -5688,6 +5773,7 @@ impl Host {
                     break;
                 }
                 line.settling = true;
+                LANDINGS.fetch_add(1, Ordering::Relaxed);
                 line.written.clear();
                 line.lists = 0;
                 std::mem::take(&mut line.line)
@@ -5872,6 +5958,17 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // `VICTORY_ASK_FIRST` (VIctory-NVIDIA edbf86e): the submission's one
+        // asking begun now, on a thread of its own, about the title lists'
+        // ranges, beside the planning, the look at flights, the sweep and the
+        // walk below; waited for where it was made before. (The landings
+        // first: one that begins after this is seen there.)
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
+            let begun = landings_now();
+            (crate::watch::ask_first(asked_spans(runs, |shadow| shadow.asked_ahead())), begun)
+        });
+        // Whether flights were waited for or settled since it was begun.
+        let mut settled_since = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -5886,6 +5983,7 @@ impl Host {
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
+            settled_since = true;
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -5934,6 +6032,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            settled_since = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -5991,7 +6090,25 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(ranges);
+            match asked_first {
+                // Begun when the submission had the lock: waited for here.
+                // Made again, whole, if flights were waited for, settled or
+                // landed since (what they put in is title memory written that
+                // it did not see); else only what it does not hold is asked:
+                // the ranges of the list of steps done on the card, which was
+                // made after it, and of copies whose range grew with it.
+                Some((first, begun)) => {
+                    first.wait();
+                    ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                    if first_made_again(settled_since, begun, landings_now()) {
+                        ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                        crate::watch::ask_once(ranges);
+                    } else if crate::watch::ask_more(ranges) {
+                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => crate::watch::ask_once(ranges),
+            }
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -6887,7 +7004,6 @@ impl HostList {
 
     /// As [`HostList::settle`], returning the barrier to record instead of
     /// recording it (frame generation batches its own).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn move_texture(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -7208,7 +7324,9 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            // (Only one in a block: the host refuses the barrier for a texture
+            // made an allocation of its own, and the prelude does not close.)
+            if *first_upload && crate::pool::is_pooled(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -8185,6 +8303,13 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
     );
+    let [begun, again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if begun > 0.0 {
+        tracing::info!(
+            "the submissions' asking begun when they had the lock, per frame (VICTORY_ASK_FIRST): {begun:.1}, {again:.1} made \
+             again whole after flights were waited for, settled or landed, {more:.1} asked for more where it was made before"
+        );
+    }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -9357,7 +9482,9 @@ impl Batch {
         let updates = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK`
+        // says: VIctory-NVIDIA 7ab985d.)
+        crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -9578,7 +9705,7 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
@@ -10016,6 +10143,46 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// `VICTORY_ALLOW_TEARING=1` (off unless set): the swap chain is made so
+/// that presents with interval 0 may tear, where the display takes it.
+fn allow_tearing_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOW_TEARING").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_VSYNC=0` or `1`: the interval of every present; unset, 1 for
+/// presents frames are generated for and 0 for the others, as before.
+fn vsync_asked() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("VICTORY_VSYNC").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    })
+}
+
+/// A present's interval and whether it may tear: `asked` is
+/// `VICTORY_VSYNC`, `generated` whether frames are generated for it,
+/// `tearing` whether the swap chain takes presents that tear. Unset and
+/// without tearing it is as it always was: 1 for a present frames are
+/// generated for (the proxy paces them against the display), else 0. A
+/// present may tear only at interval 0 (DXGI refuses the flag otherwise).
+fn present_plan(asked: Option<bool>, generated: bool, tearing: bool) -> (u32, bool) {
+    let vsync = asked.unwrap_or(generated && !tearing);
+    (u32::from(vsync), tearing && !vsync)
+}
+
+/// Whether the system presents with tearing at all.
+fn tearing_supported(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut supported = 0u32;
+    // SAFETY: the feature's value is a BOOL of four bytes.
+    let asked = unsafe { factory.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, (&raw mut supported).cast(), size_of::<u32>() as u32) };
+    asked.is_ok() && supported != 0
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -10033,8 +10200,13 @@ struct Presenter {
     panel: panel::Panel,
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
-    #[cfg(feature = "diagnostics")]
     framegen: Option<crate::framegen::Presentation>,
+    /// The flags the swap chain was made with: `ResizeBuffers` takes no
+    /// others.
+    chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    /// Presents with interval 0 may tear (`VICTORY_ALLOW_TEARING=1`, and
+    /// the display and the swap chain took it).
+    tearing: bool,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10086,8 +10258,42 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// The last present counted, and the times between presents since the
+    /// last line of them, in ms: what the frame-rate line's mean hides.
+    last: std::time::Instant,
+    intervals: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+}
+
+/// How even frames were: of the times between presents in `intervals` (ms;
+/// sorted here), the median, the 95th and 99th percentile and the longest,
+/// and how many were over 50 and over 100 ms. `None` for none. A rate of 20
+/// frames a second with every frame at 50 ms plays evenly; one with frames
+/// of 30 and 110 ms stutters, and the mean says the same of both.
+fn frame_spread(intervals: &mut [f32]) -> Option<([f32; 4], [usize; 2])> {
+    if intervals.is_empty() {
+        return None;
+    }
+    intervals.sort_unstable_by(f32::total_cmp);
+    let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
+    let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    Some(([at(0.5), at(0.95), at(0.99), intervals[intervals.len() - 1]], [over(50.0), over(100.0)]))
+}
+
+/// The line of [`frame_spread`], under a target of its own
+/// (`VICTORY_LOG='warn,victory_gpu::frame_times=info'` keeps it alone), in
+/// every build; the intervals start anew. From VIctory-NVIDIA 9fed897, where
+/// it found a hitch every 1.5 s that the frame-rate line did not show.
+fn frame_times_line(intervals: &mut Vec<f32>) {
+    if let Some(([median, p95, p99, longest], [over_50, over_100])) = frame_spread(intervals) {
+        tracing::info!(
+            target: "victory_gpu::frame_times",
+            "frame times: {} frames, median {median:.1} ms, p95 {p95:.1}, p99 {p99:.1}, longest {longest:.1}; {over_50} over 50 ms, {over_100} over 100 ms",
+            intervals.len()
+        );
+    }
+    intervals.clear();
 }
 
 impl Meter {
@@ -10101,6 +10307,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            last: now,
+            intervals: Vec::with_capacity(512),
             caption: None,
         }
     }
@@ -10136,6 +10344,9 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        let now = std::time::Instant::now();
+        self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -10153,6 +10364,8 @@ impl Meter {
         // Their counters are taken there, a moment after the frames counted.
         let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
         if five {
+            // (With the lines made every 5 s: some hundred frames a line.)
+            frame_times_line(&mut self.intervals);
             self.logged = std::time::Instant::now();
         }
         #[cfg(feature = "diagnostics")]
@@ -10432,10 +10645,7 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // Frames the frame generation proxy showed, generated ones too.
         static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        #[cfg(feature = "diagnostics")]
         let shown_now = crate::framegen::shown_total();
-        #[cfg(not(feature = "diagnostics"))]
-        let shown_now = 0u64;
         let shown = shown_now.saturating_sub(SHOWN.swap(shown_now, Ordering::Relaxed)) as f64;
         let text = if shown > 0.0 {
             let shown_fps = shown / (ms * frames / 1000.0);
@@ -10552,7 +10762,6 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.disable(&p.swap_chain);
             }
@@ -10561,7 +10770,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, p.chain_flags)
             };
             match resized {
                 Ok(()) => {
@@ -10613,7 +10822,6 @@ impl Host {
             // it crashed a run freeing objects), except under Wine where the
             // one list's wait for all in the air cost more
             // (`VICTORY_FG_SENT_AHEAD`).
-            #[cfg(feature = "diagnostics")]
             let read_now = read_now || (p.framegen.is_some() && !framegen_sent_ahead());
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
@@ -10738,7 +10946,6 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             // Frame generation's HUD-less colour: the frame before the panel.
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
             }
@@ -10765,13 +10972,10 @@ impl Host {
             }
             // Frame generation reads the last submitted upscale's depth and
             // motion in this list, before the present inserts its frames.
-            #[cfg(feature = "diagnostics")]
             let generated = match &mut p.framegen {
                 Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
                 None => false,
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let generated = false;
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10797,13 +11001,23 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
-            #[cfg(feature = "diagnostics")]
+            // The proxy paces generated frames against the display (interval
+            // 1). `VICTORY_VSYNC=0` or `1` sets the interval for every present;
+            // with `VICTORY_ALLOW_TEARING=1` on a display that takes it,
+            // interval 0 presents may tear (from MTrv0/VIctory-AMD-UM#1).
+            let (interval, tear) = present_plan(vsync_asked(), generated, p.tearing);
+            let mut status = p.swap_chain.Present(interval, if tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            if tear && status == DXGI_ERROR_INVALID_CALL {
+                // (Exclusive full screen, or a proxy that does not pass the
+                // flag on. The swap chain keeps the flag it was made with:
+                // `chain_flags` is what `ResizeBuffers` must be given.)
+                tracing::warn!("the swap chain refused a present that may tear: presenting without from here on");
+                p.tearing = false;
+                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             if let Some(fg) = &mut p.framegen {
                 fg.count_shown(&p.swap_chain);
             }
-            #[cfg(feature = "diagnostics")]
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
@@ -10840,10 +11054,12 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut tearing = allow_tearing_asked() && tearing_supported(&factory);
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
+                Flags: if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -10853,11 +11069,17 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            #[cfg(feature = "diagnostics")]
-            let (swap_chain, framegen) = match crate::framegen::enabled()
-                .then(|| crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc))
-                .flatten()
-            {
+            let mut proxy = None;
+            if crate::framegen::enabled() {
+                proxy = crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc);
+                if proxy.is_none() && tearing {
+                    tracing::warn!("FidelityFX frame generation: no proxy swap chain that may tear; trying one that may not");
+                    tearing = false;
+                    desc.Flags = 0;
+                    proxy = crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc);
+                }
+            }
+            let (swap_chain, framegen) = match proxy {
                 Some((swap_chain, fg)) => (swap_chain, Some(fg)),
                 None => (
                     factory
@@ -10866,13 +11088,9 @@ impl Host {
                     None,
                 ),
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -10885,8 +11103,9 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
-                #[cfg(feature = "diagnostics")]
                 framegen,
+                chain_flags: DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32),
+                tearing,
             })
         }
     }
@@ -11619,12 +11838,19 @@ mod refresh_tests {
         }
     }
 
+    /// One submission's asking at a time in this test process, as in the
+    /// layer (one thread prepares them): taken by [`submission`] and by the
+    /// tests that ask as a submission does themselves (VIctory-NVIDIA
+    /// 3055afd: without it one test's asking ended another's while a third
+    /// thread of that one was refreshing).
+    fn one_submission() -> std::sync::MutexGuard<'static, ()> {
+        crate::watch::one_submission()
+    }
+
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-        // One at a time, as submissions are.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one_submission();
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
@@ -11699,6 +11925,256 @@ mod refresh_tests {
                 assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
             }
         }
+    }
+
+    /// A submission's asking beside other threads' askings, as the heaps'
+    /// thread and the helpers' texture refreshes ask while one is prepared
+    /// (VIctory-NVIDIA 3055afd): copies of the same title memory refreshed by
+    /// a submission on one thread and one range at a time on another, while a
+    /// third asks about other memory without end. Whatever was written before
+    /// a round, every copy holds what title memory holds after it (an asking
+    /// that forgot pages another had not yet noted would leave one of them
+    /// behind). With the submission's askings holding only their pages
+    /// (`VICTORY_ASK_HOLD_PAGES`), and holding all memory, as before.
+    #[test]
+    fn askings_of_other_threads_beside_a_submission() {
+        const LEN: usize = 32 * PAGE;
+        let mut random = Random(0x2468_1357_ACE0_BDF9);
+        let regions = [title(LEN, false), title(LEN, true)];
+        let elsewhere = title(LEN, false);
+        // SAFETY: the test's own memory.
+        unsafe {
+            for r in regions.into_iter().chain([elsewhere]) {
+                std::ptr::write_bytes(r as *mut u8, 1, LEN);
+            }
+        }
+        // The submission's copies, and the other thread's over the same
+        // memory, cut elsewhere.
+        let cut = |spans: &[(usize, usize)]| -> Vec<(Arc<Shadow>, *mut u8, usize, usize)> {
+            regions
+                .iter()
+                .flat_map(|&region| {
+                    spans.iter().map(move |&(from, to)| {
+                        let data = memory(to - from);
+                        (Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data, region + from, to - from)
+                    })
+                })
+                .collect()
+        };
+        let ours = cut(&(0..8).map(|i| (i * 4 * PAGE, (i + 1) * 4 * PAGE)).collect::<Vec<_>>());
+        let theirs = cut(&[(100, 6 * PAGE + 9), (6 * PAGE + 9, 19 * PAGE), (19 * PAGE, LEN - 3), (3 * PAGE, 4 * PAGE + 1)]);
+        let ranges: Vec<(Arc<Shadow>, usize, usize)> = ours.iter().map(|c| (c.0.clone(), c.2, c.3)).collect();
+        // SAFETY: the test's own memory and copies.
+        let same = |c: &(Arc<Shadow>, *mut u8, usize, usize)| unsafe {
+            std::slice::from_raw_parts(c.2 as *const u8, c.3) == std::slice::from_raw_parts(c.1, c.3)
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        // Told to stop however the rounds end (a failed one too: the scope
+        // would wait for it without end).
+        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        // (Raw pointers are the test's own memory, used by one thread at a time.)
+        struct Sent<T>(T);
+        unsafe impl<T> Send for Sent<T> {}
+        unsafe impl<T> Sync for Sent<T> {}
+        let theirs = Sent(theirs);
+        // On this thread, which asks as the submission.
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                crate::watch::hold_pages_here(None);
+            }
+        }
+        let _back = Back;
+        std::thread::scope(|s| {
+            // Without end, about memory no copy here holds.
+            s.spawn(|| {
+                let mut n = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let at = elsewhere + (n * 7 % 31) * PAGE;
+                    // SAFETY: the test's own memory.
+                    unsafe { (at as *mut u8).write_volatile(n as u8) };
+                    let _ = crate::watch::writes(at, at + PAGE, false);
+                    n += 1;
+                }
+            });
+            let _stop = Stop(&stop);
+            for (pages, rounds) in [(true, 300), (false, 100)] {
+                crate::watch::hold_pages_here(Some(pages));
+                for round in 0..rounds {
+                    for _ in 0..1 + random.below(8) {
+                        let at = regions[random.below(2)] + random.below(LEN - 64);
+                        for i in 0..1 + random.below(60) {
+                            // SAFETY: the test's own memory.
+                            unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+                        }
+                    }
+                    // One range at a time on another thread, beside the submission.
+                    std::thread::scope(|s| {
+                        let theirs = &theirs;
+                        s.spawn(move || {
+                            for c in &theirs.0 {
+                                c.0.update(c.2, c.3);
+                            }
+                        });
+                        submission(&ranges, 1 + random.below(3));
+                    });
+                    for c in &ours {
+                        assert!(same(c), "pages {pages}, round {round}: a copy the submission refreshed at {:#x}+{:#x} differs", c.2, c.3);
+                    }
+                    for c in &theirs.0 {
+                        assert!(same(c), "pages {pages}, round {round}: a copy refreshed beside it at {:#x}+{:#x} differs", c.2, c.3);
+                    }
+                }
+            }
+        });
+    }
+
+    /// `VICTORY_ASK_FIRST`: an asking begun first about the title lists'
+    /// ranges and then asked for more about all of the submission's
+    /// (`crate::watch::ask_more`, with the ranges the list of steps done on
+    /// the card adds), or made again whole (`crate::watch::ask_once`, as
+    /// after flights were waited for), finds written the same pages of those
+    /// ranges as the one asking it replaces, from the same writes, and holds
+    /// every range as that one does.
+    #[test]
+    fn an_asking_begun_first_finds_what_the_one_it_replaces_finds() {
+        let _one = one_submission();
+        const LEN: usize = 64 * PAGE;
+        let mut random = Random(0x1357_9BDF_0246_8ACE);
+        let regions = [title(LEN, false), title(LEN, false)];
+        // SAFETY: the test's own memory.
+        unsafe {
+            for r in regions {
+                std::ptr::write_bytes(r as *mut u8, 1, LEN);
+            }
+        }
+        let whole: Vec<(usize, usize)> = regions.iter().map(|&r| (r, r + LEN)).collect();
+        let range = |random: &mut Random| {
+            let region = regions[random.below(2)];
+            let at = random.below(LEN - 64);
+            (region + at, region + at + 1 + random.below((LEN - at - 1).min(6 * PAGE)))
+        };
+        // Pages found written in all rounds (some must be, or nothing was
+        // compared).
+        let mut seen = 0;
+        for round in 0..150 {
+            let titles: Vec<(usize, usize)> = (0..1 + random.below(6)).map(|_| range(&mut random)).collect();
+            // The steps on the card's: new ranges, and one that grows a
+            // title list's range (the walk's span of that copy).
+            let mut all = titles.clone();
+            all.extend((0..random.below(4)).map(|_| range(&mut random)));
+            if random.below(2) == 0 {
+                let (s, e) = titles[0];
+                let region = if (regions[1]..regions[1] + LEN).contains(&s) { regions[1] } else { regions[0] };
+                all[0] = ((s - random.below(PAGE)).max(region), e);
+            }
+            let writes: Vec<usize> = (0..random.below(16)).map(|_| regions[random.below(2)] + random.below(LEN)).collect();
+            // The pages of `all` found written by `ask`, after `writes`, from
+            // the same state of the write watch; and whether every range of
+            // `all` is held. Again if another test's asking ended this one.
+            let found = |ask: &dyn Fn()| -> Vec<usize> {
+                for _ in 0..50 {
+                    // Nothing left written from before.
+                    crate::watch::ask_once(&whole);
+                    crate::watch::ask_once_end();
+                    for &at in &writes {
+                        // SAFETY: the test's own memory.
+                        unsafe { (at as *mut u8).write_volatile(round as u8) };
+                    }
+                    let (mark, _) = crate::watch::noted(0, 0);
+                    ask();
+                    let held = all.iter().all(|&(s, e)| crate::watch::asked(s, e).is_some());
+                    crate::watch::ask_once_end();
+                    if !held {
+                        continue;
+                    }
+                    let mut pages: Vec<usize> =
+                        all.iter().flat_map(|&(s, e)| crate::watch::noted(s, e).1).filter(|n| n.1 > mark).map(|n| n.0).collect();
+                    pages.sort_unstable();
+                    pages.dedup();
+                    return pages;
+                }
+                panic!("round {round}: the ranges were never all held");
+            };
+            let once = found(&|| crate::watch::ask_once(&all));
+            let more = found(&|| {
+                crate::watch::ask_first(titles.clone()).wait();
+                crate::watch::ask_more(&all);
+            });
+            let again = found(&|| {
+                crate::watch::ask_first(titles.clone()).wait();
+                crate::watch::ask_once(&all);
+            });
+            // Every page written in a range is found by the asking replaced.
+            let mut written: Vec<usize> = writes
+                .iter()
+                .filter(|&&at| all.iter().any(|&(s, e)| s / PAGE <= at / PAGE && at / PAGE < e.div_ceil(PAGE)))
+                .map(|at| at / PAGE)
+                .collect();
+            written.sort_unstable();
+            written.dedup();
+            assert!(written.iter().all(|p| once.contains(p)), "round {round}: the one asking missed a page written");
+            seen += once.len();
+            assert_eq!(more, once, "round {round}: begun first and asked for more");
+            assert_eq!(again, once, "round {round}: begun first and made again whole");
+        }
+        assert!(seen > 100, "only {seen} pages found written in all rounds");
+    }
+
+    /// `VICTORY_ASK_FIRST`: where flights were waited for or settled, or a
+    /// landing was under way or began, since the asking was begun, it is made
+    /// again whole; else only more is asked. And why: what a landing puts in
+    /// title memory after the asking begun first is not found by asking for
+    /// more (the asking that stands holds it), and is by the asking made
+    /// again whole.
+    #[test]
+    fn an_asking_begun_first_is_made_again_after_flights_settled_or_landed() {
+        use super::first_made_again;
+        assert!(!first_made_again(false, (5, false), (5, false)), "nothing settled or landed");
+        assert!(first_made_again(true, (5, false), (5, false)), "flights waited for or settled (the flights' wait, the sweep's)");
+        assert!(first_made_again(false, (5, true), (5, false)), "a landing under way when it was begun");
+        assert!(first_made_again(false, (5, false), (5, true)), "a landing under way where it was made before");
+        assert!(first_made_again(false, (5, false), (6, false)), "a landing begun and done between");
+        let _one = one_submission();
+        let region = title(8 * PAGE, false);
+        // SAFETY: the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, 8 * PAGE) };
+        let ranges = [(region + PAGE, region + 3 * PAGE), (region + 4 * PAGE, region + 6 * PAGE)];
+        let landed = region + 2 * PAGE + 8;
+        let mut checked = false;
+        for _ in 0..50 {
+            crate::watch::ask_once(&[(region, region + 8 * PAGE)]);
+            crate::watch::ask_once_end();
+            crate::watch::ask_first(ranges.to_vec()).wait();
+            let begun = super::landings_now();
+            // A landing, after the asking begun first: title memory written
+            // by us.
+            super::LANDINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: the test's own memory.
+            unsafe { (landed as *mut u8).write_volatile(7) };
+            assert!(first_made_again(false, begun, super::landings_now()));
+            let (mark, _) = crate::watch::noted(0, 0);
+            let found = || crate::watch::noted(landed, landed + 1).1.iter().any(|n| n.1 > mark);
+            // Asked for more only: nothing to ask, and the page not found.
+            // (Again if another test's asking ended this one.)
+            if crate::watch::ask_more(&ranges) {
+                crate::watch::ask_once_end();
+                continue;
+            }
+            assert!(!found(), "asking for more found a page the standing asking holds");
+            // Made again whole: found.
+            crate::watch::ask_once(&ranges);
+            crate::watch::ask_once_end();
+            assert!(found(), "the asking made again did not find what the landing wrote");
+            checked = true;
+            break;
+        }
+        assert!(checked, "the asking begun first never stood");
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it
@@ -12001,6 +12477,7 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
+                let _one = one_submission();
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
                 let mut known = false;

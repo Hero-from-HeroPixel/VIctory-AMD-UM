@@ -351,8 +351,8 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
-    let n = CHECKED[1].fetch_add(1, Relaxed);
-    MISSED_ALL.fetch_add(1, Relaxed);
+    CHECKED[1].fetch_add(1, Relaxed);
+    let n = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
@@ -415,22 +415,21 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
     let len = MARKS.len.load(Acquire);
-    if len != 0 && n >= 4 {
+    if len != 0 && n != 0 {
         let start = MARKS.start.load(Relaxed);
         let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
         if lo < hi {
             COPIES[0].fetch_add(1, Relaxed);
-            // Each slot whose first word now lies in the copy and is a view's.
-            let mut slot = (lo - start).div_ceil(32);
+            let first = (lo - start) / 32;
+            let end = (hi - start).div_ceil(32).min(len.saturating_sub(4) / 32 + 1).max(first);
             let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
+            for slot in first..end {
                 let at = start + slot * 32;
-                // SAFETY: just written by the copy, inside the heap.
+                // SAFETY: inside the heap; the copy wrote at least one of the slot's bytes.
                 if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
                     mark_slot(slot as usize);
                     marked += 1;
                 }
-                slot += 1;
             }
             COPIES[1].fetch_add(marked, Relaxed);
         }
@@ -600,6 +599,57 @@ mod tests {
         assert_eq!(take(start).unwrap(), [(0, 1), (10, 3), (999, 1)]);
         let_go(start);
         assert_eq!(mark_range(start, 32), 0);
+    }
+
+    /// A copy that writes only the END of a slot marks it too (from
+    /// MTrv0/VIctory-AMD-UM#1: before, a slot was marked only when its first
+    /// word lay in the copy, and one of under four bytes marked nothing); a
+    /// slot that holds no view record, and memory outside the heap, do not.
+    #[test]
+    fn a_copy_over_a_part_of_a_slot_marks_it() {
+        unsafe extern "system-unwind" fn plain(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
+            // SAFETY: by the caller, as `memcpy`.
+            unsafe { std::ptr::copy_nonoverlapping(from, to, n) };
+            to
+        }
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const SLOTS: usize = 64;
+        // The heap, with room before and after it, on 32 bytes.
+        let mut memory = vec![0u64; (SLOTS + 2) * 4];
+        let heap = memory.as_mut_ptr().cast::<u8>().wrapping_add(32);
+        let start = heap as u64;
+        assert!(adopt_now(start, SLOTS as u32));
+        let tag = crate::descriptor::VIEW_TAG.to_ne_bytes();
+        let slot = |i: usize| heap.wrapping_add(i * 32);
+        let copy = |to: *mut u8, bytes: &[u8]| {
+            // SAFETY: inside `memory`.
+            unsafe { copied(to, bytes.as_ptr(), bytes.len(), plain as *const () as usize) };
+        };
+        // Slots 3 and 7 hold view records already.
+        // SAFETY: inside `memory`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tag.as_ptr(), slot(3), 4);
+            std::ptr::copy_nonoverlapping(tag.as_ptr(), slot(7), 4);
+        }
+        // The last 4 bytes of slot 3, all of slot 4 (a view record) and the
+        // first 4 bytes of slot 5 (not one).
+        let mut bytes = [0u8; 40];
+        bytes[4..8].copy_from_slice(&tag);
+        copy(slot(3).wrapping_add(28), &bytes);
+        // Two bytes in the middle of slot 7; two in slot 9, which has none.
+        copy(slot(7).wrapping_add(10), &[1, 2]);
+        copy(slot(9).wrapping_add(10), &[1, 2]);
+        // Before the heap and after it: nothing, though the bytes are tags.
+        copy(heap.wrapping_sub(32), &tag);
+        copy(slot(SLOTS), &tag);
+        // The last slot, written from its first byte.
+        copy(slot(SLOTS - 1), &tag);
+        assert_eq!(take(start).unwrap(), [(3, 2), (7, 1), (SLOTS as u32 - 1, 1)]);
+        let_go(start);
+        // No heap marked: a copy is a copy.
+        copy(slot(3), &tag);
+        assert!(take(start).is_none());
+        drop(memory);
     }
 
     /// Unset, the fallback keeps the port's budget (16 pages, the watch

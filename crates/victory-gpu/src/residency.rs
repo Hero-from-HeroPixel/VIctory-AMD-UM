@@ -197,9 +197,67 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// `VICTORY_HOST_TEXTURE_SWEEP=1` (off unless set; from VIctory-NVIDIA
+/// 91cd117, where it is on and measured: private 35,970 -> 30,753 MB in 420
+/// s): while the PC is short of memory, how long a host copy of a texture
+/// whose title memory is no longer mapped is kept, in ms
+/// ([`crate::resource::let_go_idle`]); `None` while the PC has room, or off.
+/// The card's own rule keeps such copies up to ten minutes while the card
+/// has room, and here the card's memory is commit, MB for MB (40 to 961 MB
+/// of them at a time in our runs).
+///
+/// Theirs REPLACES the card's rule while the PC is short, so that copies of
+/// mapped memory never go: on a PC that is always short (ours) the card
+/// would fill. Here it is one more reason to let a copy go, beside it.
+pub(crate) fn host_texture_idle_ms() -> Option<u64> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_TEXTURE_SWEEP").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    static TOTAL: OnceLock<u64> = OnceLock::new();
+    let total = *TOTAL.get_or_init(|| crate::host::ram_sample().map_or(0, |sample| sample.4));
+    // What can still be had: the lesser of the RAM free and the commit left.
+    let head = commit_left()?.min(crate::host::available_physical_ram().unwrap_or(u64::MAX));
+    host_texture_idle_for(head, total)
+}
+
+/// [`host_texture_idle_ms`] for `head` bytes still to be had on a PC of
+/// `total` bytes of RAM: 1 s under 8 GiB, 5 s under a quarter of the RAM
+/// (16 GiB at most), else nothing.
+fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
+    if total == 0 {
+        return None;
+    }
+    let line = (total / 4).min(16 * GIB);
+    if head < 8 * GIB {
+        Some(1_000)
+    } else if head < line {
+        Some(5_000)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Their table (VIctory-NVIDIA 91cd117), and this PC's case: 32 GB of
+    /// RAM with 0.2 to 1.3 GB left to commit is always the 1 s rule.
+    #[test]
+    fn host_texture_idle_follows_host_commit_not_only_the_card() {
+        assert_eq!(host_texture_idle_for(20 * GIB, 64 * GIB), None);
+        assert_eq!(host_texture_idle_for(16 * GIB, 64 * GIB), None);
+        assert_eq!(host_texture_idle_for(15 * GIB, 64 * GIB), Some(5_000));
+        assert_eq!(host_texture_idle_for(8 * GIB, 64 * GIB), Some(5_000));
+        assert_eq!(host_texture_idle_for(7 * GIB, 64 * GIB), Some(1_000));
+        assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
+        assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
+        assert_eq!(host_texture_idle_for(GIB, 0), None);
+        assert_eq!(host_texture_idle_for(200 * MIB, 32 * GIB), Some(1_000));
+        assert_eq!(host_texture_idle_for(1300 * MIB, 32 * GIB), Some(1_000));
+        assert_eq!(host_texture_idle_for(0, 32 * GIB), Some(1_000));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

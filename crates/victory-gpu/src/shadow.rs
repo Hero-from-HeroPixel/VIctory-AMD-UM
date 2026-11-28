@@ -1779,6 +1779,87 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
+/// `VICTORY_WIDE_CHUNK=<n>` (unset, 0 or 1: as before): a submission's
+/// refreshes of copies go to the kept threads `n` at a time, and a thread is
+/// woken for every `n` of them ([`wide_each_from`]) (VIctory-NVIDIA 7ab985d).
+/// With `VICTORY_AB` naming `VICTORY_WIDE_CHUNK` (diagnostics builds) it is
+/// on and off while the title runs; on, it is the variable's `n` if that is
+/// over 1, else 16.
+///
+/// Why: most of the refreshes that go to the threads are looks that find
+/// nothing to copy (6,811-7,005 refreshes a frame in 35-39 flushes here,
+/// report 11), each taking its number from one counter all the threads
+/// share, and a flush of a few small ones woke as many threads as it had
+/// pieces.
+pub(crate) fn wide_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let chunk = *CHUNK.get_or_init(|| {
+        let chunk =
+            std::env::var("VICTORY_WIDE_CHUNK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 256);
+        if chunk > 1 {
+            tracing::info!(chunk, "refreshes of copies go to the kept threads several at a time (VICTORY_WIDE_CHUNK)");
+        }
+        chunk
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WIDE_CHUNK") {
+        return if !on { 1 } else if chunk > 1 { chunk } else { 16 };
+    }
+    chunk
+}
+
+/// [`wide_each`] for many small pieces behind a few long ones: the numbers
+/// under `single` go one at a time (the long pieces: each may be a thread's
+/// whole share), the others `chunk` at a time, and no more threads take part
+/// than there are such shares. With `chunk` 1 it is [`wide_each`]
+/// (VIctory-NVIDIA 7ab985d).
+pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let (single, chunk) = (single.min(n), chunk.max(1));
+    if chunk == 1 {
+        return wide_each(n, work);
+    }
+    let threads = (wide_threads() + 1).min(shares(n, single, chunk));
+    if threads < 2 {
+        (0..n).for_each(work);
+        return;
+    }
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                while let Some((from, to)) = claim(&next, n, single, chunk) {
+                    (from..to).for_each(|i| work(i));
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
+/// How many shares [`claim`] cuts `n` numbers into.
+fn shares(n: usize, single: usize, chunk: usize) -> usize {
+    let single = single.min(n);
+    single + (n - single).div_ceil(chunk.max(1))
+}
+
+/// The next numbers under `n` for one thread, counted on in `next`: one while
+/// they are under `single`, then up to `chunk`. `None`: all are taken.
+fn claim(next: &std::sync::atomic::AtomicUsize, n: usize, single: usize, chunk: usize) -> Option<(usize, usize)> {
+    let mut from = next.load(Ordering::Relaxed);
+    loop {
+        if from >= n {
+            return None;
+        }
+        let to = if from < single { from + 1 } else { (from + chunk).min(n) };
+        match next.compare_exchange_weak(from, to, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some((from, to)),
+            Err(now) => from = now,
+        }
+    }
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -3288,6 +3369,9 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
     std::sync::Mutex::new(crate::host::RamBand::Calm);
 
+/// `VICTORY_WINDOW_IDLE_MS` ([`crate::texture::idle_ms`]).
+static WINDOW_IDLE_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3305,7 +3389,7 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut idle_ms = crate::texture::idle_ms("VICTORY_WINDOW_IDLE_MS", &WINDOW_IDLE_MS);
     let mut keep = u64::MAX;
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
@@ -3323,6 +3407,22 @@ pub(crate) fn let_go_idle() {
                 keep = bytes / 2;
             }
         }
+    }
+    // `VICTORY_WINDOW_SHARED_PERCENT=<n>` (off unless set; from
+    // MTrv0/VIctory-AMD-UM#1, where it is 65 and always on): while that share
+    // of the PC's memory shared with the card is in use, idle copies go
+    // after 1.5 s and down to the budget (512 MB if none is set). Not
+    // measured here: the copies in use are 3 to 5 GB, and one let go is
+    // made and filled again at its next use.
+    static SHARED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(percent) = *SHARED.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_SHARED_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|p| (1..=100).contains(p))
+    }) && let Some([_, _, shared, used]) = host().and_then(|h| h.video_memory())
+        && shared > 0
+        && u128::from(used) * 100 >= u128::from(shared) * u128::from(percent)
+    {
+        idle_ms = idle_ms.min(1_500);
+        keep = keep.min(budget.unwrap_or(512 << 20));
     }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -6603,4 +6703,53 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod wide_chunk_tests {
+    // (VIctory-NVIDIA 7ab985d's tests, and one of the switch unset.)
+    use super::{claim, shares, wide_each_from};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    /// The long pieces go one at a time, the others by the chunk, each
+    /// number once.
+    #[test]
+    fn numbers_are_claimed_once_each_the_single_ones_first() {
+        let next = AtomicUsize::new(0);
+        let mut got = Vec::new();
+        while let Some(range) = claim(&next, 23, 3, 8) {
+            got.push(range);
+        }
+        assert_eq!(got, [(0, 1), (1, 2), (2, 3), (3, 11), (11, 19), (19, 23)]);
+        assert_eq!(shares(23, 3, 8), 6);
+        // More single ones named than there are numbers.
+        assert_eq!(shares(2, 5, 8), 2);
+        assert_eq!(shares(0, 0, 8), 0);
+        assert_eq!(shares(7, 0, 8), 1);
+        assert!(claim(&AtomicUsize::new(0), 0, 0, 8).is_none());
+        assert_eq!(claim(&AtomicUsize::new(0), 2, 5, 8), Some((0, 1)));
+    }
+
+    /// Every number is worked once, whatever the chunk and however few.
+    #[test]
+    fn every_number_is_worked_once_whatever_the_chunk() {
+        for (n, single, chunk) in [(0, 0, 8), (1, 0, 8), (7, 0, 8), (100, 0, 8), (1000, 3, 16), (300, 300, 4), (257, 1, 1), (9, 2, 256)] {
+            let worked: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
+            let counted = worked.clone();
+            wide_each_from(n, single, chunk, move |i| {
+                counted[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
+        }
+    }
+
+    /// The switch unset is today's behaviour: one number at a time, which
+    /// [`wide_each_from`] hands to [`super::wide_each`].
+    #[test]
+    fn unset_the_chunk_is_one() {
+        if std::env::var_os("VICTORY_WIDE_CHUNK").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert_eq!(super::wide_chunk(), 1);
+        }
+    }
 }

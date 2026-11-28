@@ -49,7 +49,7 @@ pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod framegen;
 #[cfg(windows)]
 mod host;

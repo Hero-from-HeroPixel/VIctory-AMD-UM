@@ -463,6 +463,10 @@ struct Section {
     committed: Box<[std::sync::atomic::AtomicU64]>,
     /// Made with `SEC_COMMIT`: every page is committed from the start.
     whole: bool,
+    /// The file the section is of, with [`file_physical`]: its pages are
+    /// committed as mapped views of a file are, by the mapping itself, and
+    /// count against the file, not the host's commit limit.
+    backing: Option<std::fs::File>,
 }
 
 impl Section {
@@ -502,7 +506,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !self.whole && !commit(base + page * PAGE, run * PAGE) {
+            if !self.whole && self.backing.is_none() && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             let mut new = 0;
@@ -534,7 +538,7 @@ impl Section {
         if self.whole || lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if self.backing.is_none() && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         let mut new = 0;
@@ -785,10 +789,112 @@ fn sections_of(n: usize, chunk: usize, in_place: bool) -> Option<Vec<Arc<Section
     let mut left = n;
     while left > 0 {
         let pages = left.min(chunk.max(1));
-        sections.push(Arc::new(section_of(pages, in_place)?));
+        let section = if !in_place && file_physical() { file_section_of(pages).or_else(|| section_of(pages, in_place)) } else { section_of(pages, in_place) };
+        sections.push(Arc::new(section?));
         left -= pages;
     }
     Some(sections)
+}
+
+/// `VICTORY_FILE_PHYSICAL=1` (off unless set; not under Wine; from
+/// MTrv0/VIctory-AMD-UM#1): the sections of the title's physical pages are
+/// of temporary files, deleted when the process ends, in place of the page
+/// file. What the title has written then counts against those files and
+/// not the host's commit limit (6 GiB and more of it in the game, on a PC
+/// whose runs end with error 1455). It is no less memory: the pages are in
+/// RAM while in use, and what Windows takes out of RAM it writes to the
+/// file and reads back from it as it would with the page file, so the disk
+/// is written as long as the title writes its memory.
+///
+/// Not known: whether the host opens a heap over a view of such a section
+/// (renderer port 1's 32-bit heap, [`arrange`]). If it refuses, that heap
+/// is copied as without port 1 and the log says so.
+fn file_physical() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_FILE_PHYSICAL").is_ok_and(|v| v.trim() == "1"));
+    #[cfg(test)]
+    if tests::FILES.with(std::cell::Cell::get) {
+        return true;
+    }
+    *ON && !on_wine()
+}
+
+/// Where [`file_physical`]'s files are made: `VICTORY_FILE_PHYSICAL_DIR`,
+/// else `physical` under `VICTORY_CACHE_DIR`, else `victory-physical` under
+/// the temporary folder. It needs as much room as the title's memory.
+fn file_physical_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    std::env::var_os("VICTORY_FILE_PHYSICAL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("VICTORY_CACHE_DIR").map(|d| PathBuf::from(d).join("physical")))
+        .unwrap_or_else(|| std::env::temp_dir().join("victory-physical"))
+}
+
+/// Sections of files made, and their bytes ([`file_physical`]).
+static FILE_SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`section_of`] with [`file_physical`]: a section of `pages` pages of a
+/// new file that is deleted when its last handle closes. `None` (said once)
+/// if the file or its section cannot be made: the caller makes a section of
+/// the page file.
+fn file_section_of(pages: usize) -> Option<Section> {
+    file_section_in(&file_physical_dir(), pages)
+}
+
+/// [`file_section_of`] with its file in `dir`.
+fn file_section_in(dir: &std::path::Path, pages: usize) -> Option<Section> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+    const FILE_SHARE_DELETE: u32 = 4;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static FAILED: std::sync::Once = std::sync::Once::new();
+    let size = pages * PAGE;
+    let made = (|| -> std::io::Result<(HANDLE, std::fs::File)> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("victory-physical-{}-{}.bin", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(&path)?;
+        file.set_len(size as u64)?;
+        // SAFETY: a section of a file of ours, which `Section::backing` holds.
+        let handle = unsafe {
+            CreateFileMappingW(file.as_raw_handle() as HANDLE, std::ptr::null(), PAGE_READWRITE, (size as u64 >> 32) as u32, size as u32, std::ptr::null())
+        };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((handle, file))
+    })();
+    let (handle, file) = match made {
+        Ok(made) => made,
+        Err(error) => {
+            FAILED.call_once(|| tracing::warn!(%error, dir = %dir.display(), mb = size >> 20, "VICTORY_FILE_PHYSICAL=1: no section of a file; sections of the page file, as without it"));
+            return None;
+        }
+    };
+    let (count, bytes) = (FILE_SECTIONS[0].fetch_add(1, Ordering::Relaxed) + 1, FILE_SECTIONS[1].fetch_add(size as u64, Ordering::Relaxed) + size as u64);
+    if tally::said(count) {
+        tracing::info!(dir = %dir.display(), "VICTORY_FILE_PHYSICAL=1: {count} sections of the title's physical pages are of files there, {} MB", bytes >> 20);
+    }
+    // (Not committed whole as the GPU side means it: it opens no heap on
+    // the section itself.)
+    victory_gpu::title_memory_section(handle as usize, size as u64, false);
+    let section = Section {
+        handle,
+        pages,
+        window: std::sync::OnceLock::new(),
+        committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        whole: false,
+        backing: Some(file),
+    };
+    tally::SECTIONS.fetch_add(1, Ordering::Relaxed);
+    Some(section)
 }
 
 /// A section of `pages` pages, committed whole if it is to be used
@@ -833,6 +939,7 @@ fn section_of(pages: usize, in_place: bool) -> Option<Section> {
         committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         // Under Wine `commit` answers for itself.
         whole: whole && !on_wine(),
+        backing: None,
     };
     tally::SECTIONS.fetch_add(1, Ordering::Relaxed);
     tally::SECTION_COMMITTED.fetch_add(section.committed_bytes(), Ordering::Relaxed);
@@ -969,7 +1076,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !slice.section.whole && !commit(at.Value as usize, len) {
+        if !slice.section.whole && slice.section.backing.is_none() && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -1609,6 +1716,12 @@ fn arrange(base: usize, pages: &[usize]) {
             .map(|s| &s.section)
             .find(|s| s.pages * PAGE >= bytes)
             .cloned()?;
+        if big.backing.is_some() {
+            tracing::warn!(
+                at = format_args!("{first:#x}"),
+                "renderer port 1 with VICTORY_FILE_PHYSICAL=1: the 32-bit heap's section is of a file; if the host does not open a heap over it, the heap is copied as without port 1"
+            );
+        }
         targets.push((first, Arc::downgrade(&big)));
         Some(big)
     });
@@ -2687,7 +2800,139 @@ mod tests {
     }
 
     #[test]
+    fn a_section_of_a_file_holds_what_is_written() {
+        // `VICTORY_FILE_PHYSICAL=1`'s section: of a file, its pages there
+        // without a commit of ours, counted as a section and gone with it.
+        let sections = tally::SECTIONS.load(Ordering::Relaxed);
+        let section = file_section_of(3).expect("a section of a file in the temporary folder");
+        assert!(section.backing.is_some() && !section.whole);
+        assert_eq!(section.pages, 3);
+        let at = section.window(0, section.pages).expect("a view of it all");
+        // SAFETY: the section's own view; a file's view needs no commit.
+        unsafe {
+            ((at + 3 * PAGE - 1) as *mut u8).write(7);
+            (at as *mut u8).write(5);
+            assert_eq!(((at + 3 * PAGE - 1) as *const u8).read(), 7);
+            assert_eq!((at as *const u8).read(), 5);
+            assert_eq!(((at + PAGE) as *const u8).read(), 0);
+        }
+        assert!(section.commit_shown(0, at, section.pages * PAGE));
+        drop(section);
+        // (Other tests make and drop sections beside this one: no less.)
+        assert!(tally::SECTIONS.load(Ordering::Relaxed) + 64 > sections);
+    }
+
+    thread_local! {
+        /// `VICTORY_FILE_PHYSICAL=1` for this test's thread ([`files`]).
+        pub(super) static FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Sections of files for the calls of this thread until the guard goes.
+    fn files() -> impl Drop {
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                FILES.with(|f| f.set(false));
+            }
+        }
+        FILES.with(|f| f.set(true));
+        Back
+    }
+
+    /// A folder of this test's own under the temporary one.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("victory-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn sections_of_files_are_files_of_their_size_gone_with_them() {
+        let dir = folder("files");
+        let (a, b) = (file_section_in(&dir, 2).expect("a section"), file_section_in(&dir, 5).expect("another"));
+        let mut sizes: Vec<u64> = std::fs::read_dir(&dir).expect("the folder").map(|e| e.unwrap().metadata().unwrap().len()).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [2 * PAGE as u64, 5 * PAGE as u64], "one file a section, of the section's size");
+        // What one holds the other does not show.
+        let (at_a, at_b) = (a.window(0, 2).expect("a view"), b.window(0, 5).expect("a view"));
+        // SAFETY: the sections' own views.
+        unsafe {
+            (at_a as *mut u64).write(0x1122_3344_5566_7788);
+            assert_eq!((at_b as *const u64).read(), 0);
+        }
+        drop(a);
+        assert_eq!(std::fs::read_dir(&dir).expect("the folder").count(), 1, "a section's file goes with it");
+        drop(b);
+        assert_eq!(std::fs::read_dir(&dir).expect("the folder").count(), 0);
+        std::fs::remove_dir(&dir).expect("an empty folder");
+    }
+
+    #[test]
+    fn without_a_folder_the_sections_are_of_the_page_file() {
+        // The folder's place is taken by a file: no section of a file, and
+        // the pages asked for are there all the same, of the page file.
+        let blocked = folder("blocked");
+        std::fs::write(&blocked, b"not a folder").expect("a file");
+        assert!(file_section_in(&blocked.join("under"), 2).is_none());
+        std::fs::remove_file(&blocked).expect("removed");
+        let sections = sections_of(5, 2, false).expect("sections");
+        assert!(sections.iter().all(|s| s.backing.is_none()), "not asked for: none of a file");
+    }
+
+    #[test]
+    fn asked_for_the_sections_are_of_files_unless_used_in_place() {
+        let _files = files();
+        let chunks = sections_of(5, 2, false).expect("sections");
+        assert_eq!(chunks.iter().map(|s| s.pages).collect::<Vec<_>>(), [2, 2, 1]);
+        assert!(chunks.iter().all(|s| s.backing.is_some() && !s.whole));
+        // The host opens a heap on a section used in place: the page file's.
+        let in_place = sections_of(4, 2, true).expect("sections");
+        assert!(in_place.iter().all(|s| s.backing.is_none() && s.whole));
+    }
+
+    #[test]
+    fn a_section_of_a_file_asks_for_no_commit() {
+        // Views of it show its pages without `commit`: both ways the pages
+        // of a section are committed mark them and succeed.
+        let section = file_section_in(&file_physical_dir(), 130).expect("a section");
+        let at = section.window(1, 129).expect("a view from its second page");
+        assert_eq!(section.committed_bytes(), 129 * PAGE as u64);
+        assert!(section.commit_shown(0, at - PAGE, PAGE));
+        assert_eq!(section.committed_bytes(), 130 * PAGE as u64);
+        // SAFETY: the section's own view.
+        unsafe { ((at + 128 * PAGE) as *mut u8).write(1) };
+    }
+
+    #[test]
+    fn dstorage_writes_into_pages_of_files() {
+        // `write_physical` (what a read from storage lands through) into
+        // pages nothing has mapped yet, then seen through a view.
+        let _files = files();
+        let pages = allocate(2);
+        assert!(write_physical(&pages, PAGE - 2, &[1, 2, 3, 4]), "over the two pages' border");
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(at, 2, pages.as_ptr()), at);
+        // SAFETY: mapped read-write.
+        let seen = unsafe { std::slice::from_raw_parts(at.cast::<u8>().add(PAGE - 2), 4) };
+        assert_eq!(seen, [1, 2, 3, 4]);
+        assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    #[test]
     fn the_32_bit_heap_gets_its_slices_in_address_order() {
+        heap_in_address_order(false);
+    }
+
+    /// The same with `VICTORY_FILE_PHYSICAL=1`: fresh slices of a section
+    /// of a file are exchanged as any others, and the heap's bytes are there.
+    #[test]
+    fn the_32_bit_heap_is_arranged_in_a_section_of_a_file() {
+        let _files = files();
+        heap_in_address_order(true);
+    }
+
+    fn heap_in_address_order(of_files: bool) {
         // As the title's heap: a 32-bit reservation of 64 KiB pages, all of
         // its pages from one call, mapped piece by piece in another order.
         // The title's own kind: reserve and 0x40000, no 64 KiB page bits.
@@ -2695,6 +2940,9 @@ mod tests {
         assert!(!base.is_null() && (base as usize) < 1 << 32);
         assert!(LOW_RESERVATIONS.lock().unwrap().iter().any(|r| r.0 == base as usize), "the reservation is known");
         let pages = allocate(4);
+        for number in &pages {
+            assert_eq!(page_table().pages.get(number).is_some_and(|s| s.section.backing.is_some()), of_files);
+        }
         let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
         let at = |page: usize| base.wrapping_byte_add(page * PAGE);
         // The last two pages' place first, from the array's start.
@@ -2707,7 +2955,11 @@ mod tests {
         arrange(base as usize, &pages[..2]);
         assert_eq!(index(pages[0]), Some(2));
         // SAFETY: mapped read-write.
-        unsafe { at(3).cast::<u32>().write(7) };
+        unsafe {
+            at(3).cast::<u32>().write(7);
+            assert_eq!(at(3).cast::<u32>().read(), 7);
+            assert_eq!(base.cast::<u32>().read(), 0, "a fresh page reads as zeros");
+        }
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
@@ -2745,6 +2997,19 @@ mod tests {
 
     #[test]
     fn physical_pages_map_alias_and_unmap() {
+        map_alias_and_unmap(false);
+    }
+
+    /// The same with `VICTORY_FILE_PHYSICAL=1`: pages of a section of a
+    /// file map, alias, take DirectStorage's writes and unmap as the page
+    /// file's do, with no commit of ours.
+    #[test]
+    fn physical_pages_of_files_map_alias_and_unmap() {
+        let _files = files();
+        map_alias_and_unmap(true);
+    }
+
+    fn map_alias_and_unmap(of_files: bool) {
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -2752,6 +3017,7 @@ mod tests {
         // Packed into 21 bits as `number >> 4`, as the title keeps them.
         for p in pages {
             assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+            assert_eq!(page_table().pages.get(&p).is_some_and(|s| s.section.backing.is_some()), of_files);
         }
         // Reservations of 64 KiB pages, as titles make them for mapping.
         let reserve = || {

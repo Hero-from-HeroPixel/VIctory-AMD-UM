@@ -681,6 +681,11 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// With `VICTORY_DYNAMIC_SLAB`: the run of dynamic slots tables of this
+    /// list are cut from (title heap, host heap id, the next slot, slots
+    /// left). The run is in `dynamic` whole; this is only where the next
+    /// table starts.
+    dynamic_slab: Option<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -697,13 +702,59 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_all(&self.dynamic);
     }
 }
 
+/// `VICTORY_DYNAMIC_SLAB=<slots>` (off unless set; at most 1024; from
+/// MTrv0/VIctory-AMD-UM#1, where it is 128): a list takes its dynamic slots
+/// in runs of that many and cuts its tables from them, in place of one
+/// search of the heap's map under its lock for each table. What a run has
+/// left when a table does not fit, or when the list ends, is taken and not
+/// used until the list has run: with many lists recorded at once the heap
+/// can run out where it did not ("no free dynamic descriptor slots"), so it
+/// is to be measured before it is a default.
+fn dynamic_slab() -> u32 {
+    static SLOTS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        std::env::var("VICTORY_DYNAMIC_SLAB").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.min(1024))
+    })
+}
+
 impl State {
+    /// `n` consecutive dynamic slots of `host` (the host heap of the title
+    /// heap at `heap`) for this list, held until it has run: the first's
+    /// index. Cut from the list's run with [`dynamic_slab`].
+    fn take_dynamic(&mut self, heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+        self.take_dynamic_in(dynamic_slab(), heap, host, n)
+    }
+
+    /// [`State::take_dynamic`] with runs of `slab` slots (0: none).
+    fn take_dynamic_in(&mut self, slab: u32, heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+        if slab != 0 {
+            let id = host.id();
+            if let Some((of, host_id, next, left)) = &mut self.dynamic_slab
+                && (*of, *host_id) == (heap, id)
+                && *left >= n
+            {
+                let first = *next;
+                *next += n;
+                *left -= n;
+                return Some(first);
+            }
+            if n <= slab
+                && let Some(base) = host.dynamic(slab)
+            {
+                self.dynamic.push((heap, id, base, slab));
+                self.dynamic_slab = Some((heap, id, base + n, slab - n));
+                return Some(base);
+            }
+        }
+        let first = host.dynamic(n)?;
+        self.dynamic.push((heap, host.id(), first, n));
+        Some(first)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -719,9 +770,9 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        self.dynamic_slab = None;
+        crate::descriptor::release_dynamic_all(&self.dynamic);
+        self.dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -897,6 +948,114 @@ impl<T> HeapRanges<T> {
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
         self.0.iter().flatten()
+    }
+}
+
+#[cfg(test)]
+mod dynamic_slab_tests {
+    use super::State;
+    use crate::descriptor::host::HostHeap;
+
+    /// The slots a list holds, as (first, count), in the order taken.
+    fn held(state: &State) -> Vec<(u32, u32)> {
+        state.dynamic.iter().map(|&(_, _, first, n)| (first, n)).collect()
+    }
+
+    /// Without `VICTORY_DYNAMIC_SLAB` each table has its own run, as before.
+    #[test]
+    fn without_a_slab_each_table_takes_its_own_slots() {
+        let Some(host) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let mut state = State::default();
+        let a = state.take_dynamic_in(0, 0x1000, &host, 3).unwrap();
+        let b = state.take_dynamic_in(0, 0x1000, &host, 1).unwrap();
+        assert_eq!(held(&state), [(a, 3), (b, 1)]);
+        assert!(state.dynamic_slab.is_none());
+        // (The heap at 0x1000 is no registered heap: the state's drop frees
+        // nothing, and the host heap goes with the test.)
+    }
+
+    /// With it, tables are cut from one run until one does not fit; a table
+    /// bigger than a run, and one for another heap, do not take from it.
+    #[test]
+    fn tables_are_cut_from_runs_of_the_slabs_size() {
+        let Some(host) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let free = || host.free_slots();
+        let whole = free();
+        let mut state = State::default();
+        let a = state.take_dynamic_in(8, 0x1000, &host, 3).unwrap();
+        let b = state.take_dynamic_in(8, 0x1000, &host, 3).unwrap();
+        assert_eq!(b, a + 3, "the second table follows the first in the run");
+        assert_eq!(held(&state), [(a, 8)], "the list holds the run whole");
+        assert_eq!(free(), whole - 8);
+        // Two slots left: a table of three starts a new run.
+        let c = state.take_dynamic_in(8, 0x1000, &host, 3).unwrap();
+        assert!(c >= a + 8 || c + 8 <= a, "a run of its own: {c} beside {a}");
+        assert_eq!(held(&state), [(a, 8), (c, 8)]);
+        // The new run serves on: its fourth and fifth slot.
+        assert_eq!(state.take_dynamic_in(8, 0x1000, &host, 2), Some(c + 3));
+        // A table bigger than a run has slots of its own, and the run stays.
+        let big = state.take_dynamic_in(8, 0x1000, &host, 20).unwrap();
+        assert_eq!(held(&state), [(a, 8), (c, 8), (big, 20)]);
+        assert_eq!(state.take_dynamic_in(8, 0x1000, &host, 1), Some(c + 5));
+        // Another title heap: never from this heap's run.
+        let other = state.take_dynamic_in(8, 0x2000, &host, 1).unwrap();
+        assert!(other >= c + 8 || other < c, "{other} outside the run at {c}");
+        assert_eq!(free(), whole - 8 - 8 - 20 - 8);
+        // No table shares a slot with another.
+        let mut tables = [(a, 3), (b, 3), (c, 3), (c + 3, 2), (big, 20), (c + 5, 1), (other, 1)];
+        tables.sort_unstable();
+        assert!(tables.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "{tables:?}");
+        // Given back as the list's end does: every slot is free again.
+        host.release_all(state.dynamic.iter().map(|&(_, id, first, n)| (id, first, n)));
+        assert_eq!(free(), whole);
+    }
+
+    /// A list that has run gives everything back at once, its run with the
+    /// tables cut from it, and cuts no table from that run afterwards.
+    #[test]
+    fn a_list_that_has_run_holds_no_slots_and_no_run() {
+        let Some(host) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let mut state = State::default();
+        let a = state.take_dynamic_in(8, 0x1000, &host, 3).unwrap();
+        state.take_dynamic_in(8, 0x1000, &host, 20).unwrap();
+        assert_eq!(held(&state).len(), 2);
+        state.tables_done();
+        assert!(held(&state).is_empty() && state.dynamic_slab.is_none());
+        // (0x1000 is no registered heap, so the host heap still counts the
+        // slots as taken: the next table must not be cut from the old run.)
+        let b = state.take_dynamic_in(8, 0x1000, &host, 3).unwrap();
+        assert!(b >= a + 8 || b + 8 <= a, "a run of its own after the list ran: {b} beside {a}");
+        // Done twice: nothing more to give.
+        state.tables_done();
+        state.tables_done();
+        assert!(held(&state).is_empty());
+    }
+
+    /// When the heap has no run of the slab's size left, a table still gets
+    /// slots of its own if there are that many.
+    #[test]
+    fn a_table_gets_its_own_slots_when_no_run_is_left() {
+        let Some(host) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        // All but 6 slots taken, in two pieces (a run has no more than the
+        // heap's dynamic slots).
+        let dynamic = host.free_slots();
+        let half = (dynamic - 6) / 2;
+        let (x, y) = (host.dynamic(half).unwrap(), host.dynamic(dynamic - 6 - half).unwrap());
+        let mut state = State::default();
+        let a = state.take_dynamic_in(8, 0x1000, &host, 4).expect("four of the six left");
+        assert_eq!(held(&state), [(a, 4)]);
+        assert!(state.dynamic_slab.is_none(), "no run was had");
+        assert_eq!(state.take_dynamic_in(8, 0x1000, &host, 4), None, "two left");
+        assert_eq!(state.take_dynamic_in(8, 0x1000, &host, 2).map(|_| held(&state).len()), Some(2));
+        host.release_all([(host.id(), x, half), (host.id(), y, dynamic - 6 - half)].into_iter());
     }
 }
 
@@ -2285,6 +2444,10 @@ impl State {
             }
             Some(s)
         };
+        // (Not `self.pipeline` in the closure: `take_dynamic` below borrows
+        // the state while the closure lives.)
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             root_window(s, a, 2, compute, p);
             let len = s.left(a).min(limit);
@@ -2292,7 +2455,7 @@ impl State {
             match writes {
                 RootWrites::Yes => {
                     #[cfg(feature = "diagnostics")]
-                    crate::host::wide_write(a, len, self.pipeline);
+                    crate::host::wide_write(a, len, pipeline);
                     s.gpu_writes(list, a, len);
                 }
                 RootWrites::NotThisView => {
@@ -2338,10 +2501,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.take_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2410,10 +2572,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.take_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4776,15 +4937,13 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n) else {
+            let Some(first) = self.take_dynamic(std::ptr::from_ref(heap) as usize, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -4983,7 +5142,6 @@ impl State {
     /// Frame generation: at a full-screen draw that lays the UI layer over
     /// the frame ([`crate::pipeline::host::HostPipeline::over`]), the target
     /// as it is before it ([`crate::framegen::keep_before_ui`]).
-    #[cfg(feature = "diagnostics")]
     fn keep_frame_before_ui(&self, list: &HostList) {
         const COPY_SOURCE: u32 = 0x800;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -5004,7 +5162,6 @@ impl State {
     /// Frame generation: the UI layer that draw lays over the frame goes to
     /// the proxy swap chain instead ([`crate::framegen::keep_ui_layer`]);
     /// true if the draw is to be left out.
-    #[cfg(feature = "diagnostics")]
     fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
         const SHADER_READ: u32 = 0x40 | 0x80;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -5044,7 +5201,6 @@ impl State {
 
     /// Frame generation 4 (`VICTORY_FIDELITYFX_FRAMEGEN=4`): the camera of
     /// the title's full-screen velocity pass ([`crate::framegen::camera`]).
-    #[cfg(feature = "diagnostics")]
     fn record_framegen_camera(&self, list: &HostList) {
         if !crate::framegen::ml_enabled() {
             return;
@@ -5074,7 +5230,6 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        #[cfg(feature = "diagnostics")]
         if vertices == 3 && instances == 1 {
             self.keep_frame_before_ui(list);
             if self.ui_layer_to_proxy(list) {
@@ -5095,7 +5250,6 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            #[cfg(feature = "diagnostics")]
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }

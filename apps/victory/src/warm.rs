@@ -89,7 +89,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
             drop(state);
-            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            note_done(&mut *lock(&done_out), &fingerprint, &keys[n], there);
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
@@ -111,6 +111,18 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.iter().sum::<f64>() / 1e3
     );
     Ok(())
+}
+
+/// Writes a pipeline down in `warm-done.txt` if it got a host pipeline. One
+/// with none was left out (a pipeline the run's switches leave out, such as
+/// the ~1,000 `CS_RaytracingResolve` without the structure builder) or
+/// refused: not done, so that a warm with other switches still makes it.
+/// Written down, a later warm with ray tracing on skipped them for good and
+/// every ray-traced run made them in play (VIctory-NVIDIA 5ed66db).
+fn note_done(out: &mut impl Write, fingerprint: &str, key: &str, there: bool) {
+    if there {
+        let _ = writeln!(out, "{fingerprint} {key}");
+    }
 }
 
 fn run_batches(
@@ -261,6 +273,17 @@ mod tests {
             .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()?)
+    }
+
+    /// Only a pipeline that got a host pipeline is written down as done; one
+    /// left out or refused is asked again by the next warm.
+    #[test]
+    fn only_pipelines_with_a_host_pipeline_are_done() {
+        let mut out = Vec::new();
+        note_done(&mut out, "f1", "left-out", false);
+        assert!(out.is_empty());
+        note_done(&mut out, "f1", "made", true);
+        assert_eq!(String::from_utf8(out).unwrap(), "f1 made\n");
     }
 
     #[test]

@@ -109,13 +109,18 @@ What is known to be wrong:
 - Black triangles hang from the open rear doors of some vans.
 - A few black surfaces are still seen now and then; most are gone (see above).
 - **Memory is tight on 32 GB:** 0.2 to 1.3 GB of commit is left in play, and a
-  run ends when the system refuses more. Every megabyte in the card's memory is
+  run ends when the system refuses more. Since 2026-11-28 `scripts\play.ps1`
+  holds less on the card (dead texture copies let go, texture blocks of 8 MiB
+  that are given back, small textures packed at 4 KiB): 26.6 GB of private
+  bytes at most in a run of 7 minutes where the run before had 29.5. Every megabyte in the card's memory is
   charged as commit too. Restart Windows before a long session, or give it a
   page file of 32 GB or more.
 - The first run of a new build stutters while the driver makes pipelines
   (`victory warm` makes them ahead), and the world takes long to load in.
 
-Measured and not worth it on this PC, so left off: `VICTORY_PORT_CBV`,
+Measured and not worth it on this PC, so left off: `VICTORY_WIDE_CHUNK`,
+`VICTORY_ASK_HOLD_PAGES`, `VICTORY_ASK_FIRST` and `VICTORY_DYNAMIC_SLAB` (A/B
+runs of 2026-11-28: under a millisecond, or none at like draws), `VICTORY_PORT_CBV`,
 `VICTORY_PORT_GUARD`, `VICTORY_PORT_JOURNAL`, `VICTORY_WIDE_SPIN`,
 `VICTORY_LANE_CORE`, `VICTORY_WIDE_THREADS`, `VICTORY_WRITTEN_VIEWS`,
 `VICTORY_PORT_RT`, a bigger share of the card for windows
@@ -142,6 +147,14 @@ is read.
 | `VICTORY_PORT_CONSTANTS=1` (set) | The title's 185 MB graphics heap is read by the card where the title writes it |
 | `VICTORY_CARD_BUFFERS_MIN_MB=2` (set) | Buffers from 2 MiB are compared on the card instead of on the processor |
 | `VICTORY_SECTION_MB=256` (set) | The title's physical memory in sections of that many MB (`0`: one section, as before; 256 or more with the setting above) |
+| `VICTORY_HOST_TEXTURE_SWEEP=1` (set) | Host copies of textures whose title memory is no longer mapped go after a second while the PC is short of memory (`0`: only by the card's own rule) |
+| `VICTORY_TEXTURE_BLOCK_MB=8`, `VICTORY_TEXTURE_PLACE=fullest` (set) | Texture blocks of that size, new textures placed in the fullest, so that blocks empty and are given back (`64` and `first`: as before) |
+| `VICTORY_POOL_SMALL=1` (set) | Small textures at multiples of 4 KiB in their block instead of 64 KiB (`0`: as before; the first thing to take out if the card is lost) |
+| `VICTORY_BVH_MISS=1` (set without `-RayTracing`) | The title's rays miss while the ray-tracing structures are not built, instead of walking unbuilt memory: ends the purple plants and bluish shade |
+| `VICTORY_FILE_PHYSICAL=1` | The title's physical memory in temporary files instead of the page file (about 4 GB; `VICTORY_FILE_PHYSICAL_DIR` says where). It runs; what it saves is not measured yet |
+| `VICTORY_KBM_PC=1` | Keyboard and mouse as the pad: W A S D, F2 or the key left of 1 locks the mouse for looking, Esc or P frees it, left button fire, right button aim |
+| `VICTORY_ALLOW_TEARING=1`, `VICTORY_VSYNC=0` or `1` | Presents that may tear; the interval of every present |
+| `VICTORY_POOL_STATS=1` | The textures in blocks counted by the size of their pieces |
 | `VICTORY_STALE_TEXTURES=start` | The rule for textures packed into one block as it was before 2026-11-27 (slots made empty); `0`: no slot is ever taken to be stale |
 | `VICTORY_VRAM_BUDGET_MB=<n>` | No more than that of the card's memory taken as the budget; less on the card is less commit, and textures held back. Not measured here |
 | `VICTORY_RECHECK_LATE=<frames>` | Uploaded textures picked by index are looked at again for as long as they are shown, for a texture the title fills late |
@@ -228,6 +241,16 @@ The lines that say most, each printed every few seconds:
 
 A log holds the paths of your folders (your user name among them) and the
 names of the title's shaders, no game data. Look through it before you post it.
+
+### Checking a build with the game
+
+`scripts\test-runs.ps1 -Exe <path>` goes through a set of runs one after
+another, each with its settings, what to do in it and its own log in
+`target\runs` (`-List` shows them; `-Run defaults,blocks` picks some).
+`scripts\check-runs.ps1` then reads the logs and says of each run whether it
+failed (an error, a lost device, out of commit, a crash), its frame times and
+memory in the open world, and what the run was made to show. It reads any log
+of a run: `scripts\check-runs.ps1 -Files target\myrun.log`.
 
 ### FSR 4 upscaling and frame generation
 
@@ -373,6 +396,16 @@ here.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
 - **trustno1-coder/VIctory-NVIDIA**: the prelude pool, the card budget, slot
   eviction and other ports named in the commits.
+- **Zelbrad** ([pull request 1](https://github.com/MTrv0/VIctory-AMD-UM/pull/1),
+  with ideas credited there to **SlaktarnVI** and **RAZDA4A-XEN**): the title's
+  physical memory in files, keyboard and mouse as the pad, the panel's fix for
+  hybrid processors, descriptor slots given back together, tearing. Taken by
+  hand, each behind its switch.
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** and
+  VIctory-NVIDIA again (2026-11-28): the fix that lets small texture blocks
+  run, the sweep of unmapped texture copies, rays that miss unbuilt structures,
+  two translator fixes, the ocean's read-back, and the counts that showed what
+  small textures cost.
 - **hashcat**: AMD FidelityFX frame generation on the host's upscaled frames
   (`-FrameGen`), got working on this project by porting **SlaktarnVI**'s
   implementation of frame generation.

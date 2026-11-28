@@ -522,6 +522,19 @@ pub(crate) fn memory() -> [u64; 3] {
 /// Staging buffers let go as idle since the start, and their bytes.
 static LET_GO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// How long a copy nothing names is kept, in ms: what the PC's free memory
+/// gives ([`crate::host::ram_idle_ms`]), or the variable `name` if it is
+/// set (read once into `set`; at least 1,500: below that a copy let go is
+/// made again within the frames that still use it). From
+/// MTrv0/VIctory-AMD-UM#1: `VICTORY_WINDOW_IDLE_MS` for the copies of
+/// windows outside buffers, `VICTORY_STAGING_IDLE_MS` for texture staging.
+pub(crate) fn idle_ms(name: &str, set: &std::sync::OnceLock<Option<u64>>) -> u64 {
+    match *set.get_or_init(|| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok())) {
+        Some(ms) => ms.max(1_500),
+        None => crate::host::ram_idle_ms(crate::host::available_physical_ram()),
+    }
+}
+
 /// For the memory line: staging buffers let go as idle, and their bytes.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn let_go() -> [u64; 2] {
@@ -546,7 +559,8 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    static STAGING_IDLE_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let idle_ms = idle_ms("VICTORY_STAGING_IDLE_MS", &STAGING_IDLE_MS);
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -2081,6 +2095,34 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use std::sync::OnceLock;
+
+    /// `VICTORY_WINDOW_IDLE_MS` / `VICTORY_STAGING_IDLE_MS`: a set time is
+    /// taken, but no less than 1.5 s; unset, what the PC's free memory gives.
+    #[test]
+    fn a_set_idle_time_is_taken_but_not_under_a_second_and_a_half() {
+        let set = |ms| {
+            let cell = OnceLock::new();
+            cell.set(Some(ms)).unwrap();
+            super::idle_ms("VICTORY_NO_SUCH_VARIABLE", &cell)
+        };
+        assert_eq!(set(2_500), 2_500);
+        assert_eq!(set(100), 1_500);
+        assert_eq!(set(0), 1_500);
+        assert_eq!(set(600_000), 600_000);
+        let unset = OnceLock::new();
+        unset.set(None).unwrap();
+        let by_ram = super::idle_ms("VICTORY_NO_SUCH_VARIABLE", &unset);
+        assert!(by_ram >= 1_000, "what free memory gives: {by_ram}");
+        // Read from the variable once: unset here, and kept.
+        let read = OnceLock::new();
+        let _ = super::idle_ms("VICTORY_NO_SUCH_VARIABLE", &read);
+        assert_eq!(read.get(), Some(&None));
+    }
 }
 
 #[cfg(test)]

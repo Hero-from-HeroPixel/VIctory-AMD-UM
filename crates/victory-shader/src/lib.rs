@@ -26,7 +26,11 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 3;
+///
+/// 4: `v_div_fixup_f32` lets a zero numerator or an infinite denominator
+/// win over a NaN quotient, and a `v_cndmask_b32` on a mask held as a
+/// number asks for the console's lanes (VIctory-NVIDIA feb90ad, e399f15).
+pub const TRANSLATOR_VERSION: u32 = 4;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

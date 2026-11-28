@@ -169,6 +169,19 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Ray-tracing node tests that answer no hit (`VICTORY_BVH_NO_HIT=1`)
+        // or miss every node (`VICTORY_BVH_MISS=1`), both off by default and
+        // never on with `VICTORY_BVH_BUILDER=1`: only while on, so that the
+        // translations cached without them keep their key
+        // (VIctory-NVIDIA ac24e23, 0721b91).
+        if victory_shader::emit::bvh_no_hit() {
+            tracing::info!("VICTORY_BVH_NO_HIT=1: ray-tracing node tests answer no hit and read nothing");
+            bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
+        }
+        if victory_shader::emit::bvh_miss() {
+            tracing::info!("VICTORY_BVH_MISS=1: ray-tracing node tests miss every node");
+            bytes.extend_from_slice(b"VICTORY_BVH_MISS=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -713,5 +726,58 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    /// `VICTORY_BVH_NO_HIT=1` and `VICTORY_BVH_MISS=1` each give translations a key of their
+    /// own, so they never meet those of the full walk; off, set to 0, or blocked by
+    /// `VICTORY_BVH_BUILDER=1` they leave the default key, so the caches made without them
+    /// stay (VIctory-NVIDIA ac24e23). The key is read once a process, so each setting is
+    /// a child run of this test.
+    #[test]
+    fn bvh_no_hit_changes_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_BVH_NO_HIT_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\nbvh-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |vars: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "shader_cache::tests::bvh_no_hit_changes_the_shader_cache_key",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_BVH_NO_HIT")
+            .env_remove("VICTORY_BVH_MISS")
+            .env_remove("VICTORY_BVH_BUILDER");
+            for &(name, value) in vars {
+                cmd.env(name, value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("bvh-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let (no_hit, miss, builder) = ("VICTORY_BVH_NO_HIT", "VICTORY_BVH_MISS", "VICTORY_BVH_BUILDER");
+        let default_key = key(&[]);
+        assert_eq!(default_key, key(&[(no_hit, "0")]), "default is off and matches VICTORY_BVH_NO_HIT=0");
+        assert_eq!(default_key, key(&[(miss, "0")]), "default is off and matches VICTORY_BVH_MISS=0");
+        assert_eq!(default_key, key(&[(builder, "1")]), "default shares key with VICTORY_BVH_BUILDER=1");
+        assert_eq!(
+            default_key,
+            key(&[(no_hit, "1"), (miss, "1"), (builder, "1")]),
+            "VICTORY_BVH_BUILDER=1 turns both off"
+        );
+        let no_hit_on = key(&[(no_hit, "1")]);
+        assert_eq!(no_hit_on, key(&[(no_hit, "1"), (builder, "0")]), "opt-in no-hit shares one key");
+        assert_ne!(default_key, no_hit_on, "VICTORY_BVH_NO_HIT=1 must use a key of its own");
+        let miss_on = key(&[(miss, "1")]);
+        assert_ne!(default_key, miss_on, "VICTORY_BVH_MISS=1 must use a key of its own");
+        assert_ne!(no_hit_on, miss_on, "the two give different translations");
     }
 }

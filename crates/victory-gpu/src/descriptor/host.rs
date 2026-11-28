@@ -2254,7 +2254,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
-    /// [`HostHeap::release`]: the first's index.
+    /// [`HostHeap::release_all`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
@@ -3305,24 +3305,42 @@ impl HostHeap {
         self.id
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap.
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
+    /// Dynamic slots free now.
+    #[cfg(test)]
+    pub(crate) fn free_slots(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// [`HostHeap::release_all`] for one run.
+    #[cfg(test)]
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        if id != self.id {
-            return;
-        }
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
+        self.release_all(std::iter::once((id, first, n)));
+    }
+
+    /// Gives back runs of dynamic slots (`id`, `first`, `n`: `n` slots from
+    /// `first`, an index [`HostHeap::dynamic`] returned; only if `id` is
+    /// this host heap's) under one taking of the map's lock.
+    pub(crate) fn release_all(&self, runs: impl Iterator<Item = (u64, u32, u32)>) {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let mut given = 0u32;
+        let mut any = false;
+        for (id, first, n) in runs {
+            if id != self.id {
+                continue;
+            }
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                given += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
+                any = true;
+            }
+        }
+        if any {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -7151,6 +7169,35 @@ mod tests {
         heap.release(heap.id(), a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    /// A list's runs given back in one call: each is free again, a run of
+    /// another heap's identity or outside the dynamic slots is passed by,
+    /// and a run past the end gives back what there is of it.
+    #[test]
+    fn runs_of_dynamic_slots_are_given_back_together() {
+        let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            return; // no host GPU
+        };
+        let free = |h: &HostHeap| h.free.load(std::sync::atomic::Ordering::Relaxed);
+        let whole = free(&a);
+        let (x, y, z) = (a.dynamic(3).unwrap(), a.dynamic(1).unwrap(), a.dynamic(128).unwrap());
+        assert_eq!(free(&a), whole - 132);
+        // `y` stays; a run under another identity and one below the dynamic
+        // slots (a title slot's index) are not this heap's to free.
+        a.release_all([(a.id(), x, 3), (b.id(), y, 1), (a.id(), 0, 4), (a.id(), z, 128)].into_iter());
+        assert_eq!(free(&a), whole - 1);
+        // Given back twice: counted once.
+        a.release_all([(a.id(), x, 3), (a.id(), x, 3)].into_iter());
+        assert_eq!(free(&a), whole - 1);
+        // The freed slots are found again, the kept one is not handed out.
+        let again = a.dynamic(3).unwrap();
+        assert!(again + 3 <= y || again > y, "{again} beside {y}");
+        // A run that would reach past the last slot: what is there of it.
+        let last = a.count + a.dynamic - 2;
+        a.release_all(std::iter::once((a.id(), last, 50)));
+        a.release_all(std::iter::empty());
+        assert_eq!(free(&a), whole - 4);
     }
 
     #[test]

@@ -320,6 +320,10 @@ fn watch(from: &mpsc::Receiver<Job>) {
     let mut seen: [Seen; 4] = Default::default();
     let mut told = crate::host::now_ms();
     let mut sets = 0;
+    // `VICTORY_POP_MIN_BLIPS=<blocks>`: pictures are saved only around frames
+    // with that many blips or more (of 880 blocks), so that the 200 sets go
+    // to a flicker of the whole picture and not to textures popping in.
+    let least: usize = std::env::var("VICTORY_POP_MIN_BLIPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     while let Ok(job) = from.recv() {
         while crate::host::submissions().1 < job.flown {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -389,7 +393,8 @@ fn watch(from: &mpsc::Receiver<Job>) {
                     now.ms as f64 / 1e3
                 );
             }
-            if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
+            let worth = if least > 0 { blips >= least } else { blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2) };
+            if worth && sets < 200 {
                 sets += 1;
                 save(before);
                 save(now);

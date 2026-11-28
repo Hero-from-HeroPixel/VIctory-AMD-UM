@@ -757,6 +757,87 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// What [`counted`] was told of it.
+    small: u64,
+}
+
+/// `VICTORY_POOL_STATS=1` (off unless set; from VIctory-NVIDIA ecfa1a6): the
+/// textures in blocks are counted by the size of their pieces, and for each
+/// one made the host is asked once more what it would hold at multiples of 4
+/// KiB ([`small_placement`], `VICTORY_POOL_SMALL=1`, off here since two
+/// device losses of 2026-11-25). The line ([`stats_line`]) says what that
+/// placement would save before it is tried again. Theirs, on a card of 8
+/// GiB: 13,748 textures that held 907 MB would have held 222 MB.
+fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_STATS").is_some_and(|v| v == "1"))
+}
+
+/// The live textures by their piece's bytes (64 KiB and less, to 256 KiB, to
+/// 1 MiB, to 4 MiB, more): how many, and the bytes.
+static LIVE: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// The live textures that could lie at multiples of 4 KiB and do not: how
+/// many, the bytes their pieces hold, and the bytes they would hold there.
+static SMALLER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The class of a piece of `len` bytes in [`LIVE`].
+fn class(len: u64) -> usize {
+    match len {
+        0..=0x1_0000 => 0,
+        0x1_0001..=0x4_0000 => 1,
+        0x4_0001..=0x10_0000 => 2,
+        0x10_0001..=0x40_0000 => 3,
+        _ => 4,
+    }
+}
+
+/// A texture took a piece of `len` bytes (`made`) or gave it back; `small`:
+/// the bytes it would hold at multiples of 4 KiB, 0 if it could not lie
+/// there or was not asked ([`stats_on`]).
+fn counted(live: &[[AtomicU64; 2]; 5], smaller: &[AtomicU64; 3], len: u64, small: u64, made: bool) {
+    let step = |counter: &AtomicU64, by: u64| {
+        if made {
+            counter.fetch_add(by, Ordering::Relaxed);
+        } else {
+            counter.fetch_sub(by, Ordering::Relaxed);
+        }
+    };
+    let class = &live[class(len)];
+    step(&class[0], 1);
+    step(&class[1], len);
+    if small != 0 {
+        step(&smaller[0], 1);
+        step(&smaller[1], len);
+        step(&smaller[2], small);
+    }
+}
+
+/// The log's line of [`stats_on`], made with the memory lines; nothing
+/// without the switch.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn stats_line() {
+    if !stats_on() {
+        return;
+    }
+    let live: [[u64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| LIVE[i][j].load(Ordering::Relaxed)));
+    let smaller: [u64; 3] = std::array::from_fn(|i| SMALLER[i].load(Ordering::Relaxed));
+    let mb = |bytes: u64| bytes >> 20;
+    tracing::info!(
+        "textures in blocks by their piece (VICTORY_POOL_STATS=1): {} of 64 KiB ({} MB), {} to 256 KiB ({} MB), {} to 1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where they hold {} MB (VICTORY_POOL_SMALL=1)",
+        live[0][0],
+        mb(live[0][1]),
+        live[1][0],
+        mb(live[1][1]),
+        live[2][0],
+        mb(live[2][1]),
+        live[3][0],
+        mb(live[3][1]),
+        live[4][0],
+        mb(live[4][1]),
+        smaller[0],
+        mb(smaller[2]),
+        mb(smaller[1]),
+    );
 }
 
 struct Methods([*const (); 3]);
@@ -794,6 +875,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            if stats_on() {
+                counted(&LIVE, &SMALLER, gone.piece.len, gone.small, false);
+            }
             lock(&*TEXTURES).give(gone.piece, now());
         }
         left
@@ -979,10 +1063,29 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data a texture cut from a block carries: what gives its
+/// piece back ([`give_back_with`]).
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` lies in a block of ours (it may then lie where another
+/// texture did, and its first upload is told to the card with an aliasing
+/// barrier). One made an allocation of its own, too big for a block
+/// ([`made_alone`]), does not: the host refuses an aliasing barrier for it,
+/// and the list it is in does not close ("a host state prelude did not
+/// record", 0x80070057: what ended the run with blocks of 8 MiB, where 150
+/// MB of textures were made alone in 9 s). From VIctory-NVIDIA cc3b465.
+pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut size = 0u32;
+    // SAFETY: a live resource; asks only whether the data is there (its size).
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1024,6 +1127,17 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    // For the count ([`stats_on`]): what its piece would be at multiples of
+    // 4 KiB, if it does not lie at those and the host would have it there.
+    let small = if stats_on() && info.Alignment > u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+        let mut at = d;
+        at.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        // SAFETY: a plain query.
+        let there = unsafe { device.GetResourceAllocationInfo(0, &[at]) };
+        if there.SizeInBytes != u64::MAX && there.Alignment == at.Alignment { there.SizeInBytes } else { 0 }
+    } else {
+        0
+    };
     let ripe = Ripe::now();
     // Too big for a block: an allocation of its own (the caller's), as
     // those over 64 MiB always were. With smaller blocks
@@ -1066,7 +1180,10 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            if stats_on() {
+                counted(&LIVE, &SMALLER, piece.len, small, true);
+            }
+            give_back_with(&made, piece, small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1135,6 +1252,101 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    /// A texture in a block is known as one, a texture of its own is not;
+    /// and the host does refuse an aliasing barrier for the second, at the
+    /// list's close, which is why the first upload asks ([`is_pooled`]).
+    #[test]
+    fn only_a_texture_in_a_block_takes_an_aliasing_barrier() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let device = &host.device;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut alone: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a small card texture.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut alone,
+                )
+                .expect("a texture of its own");
+        }
+        let alone = alone.unwrap();
+        assert!(!is_pooled(&alone));
+        // What a prelude records for a first upload, and whether it closes.
+        let closes = |texture: &ID3D12Resource| -> windows::core::Result<()> {
+            // SAFETY: a list of our own, recorded and closed here; the
+            // barrier borrows the texture for the call.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            pResourceAfter: std::mem::transmute_copy(texture),
+                        }),
+                    },
+                }]);
+                list.Close()
+            }
+        };
+        let refused = closes(&alone).expect_err("an aliasing barrier for a texture of its own");
+        assert_eq!(refused.code(), windows::Win32::Foundation::E_INVALIDARG);
+        if !on() {
+            return; // `VICTORY_POOL=0`
+        }
+        // SAFETY: a description of ours.
+        let Some(pooled) = (unsafe { texture(device, &raw const desc, D3D12_RESOURCE_STATE_COPY_DEST) }) else {
+            return; // the host gave no block
+        };
+        assert!(is_pooled(&pooled));
+        closes(&pooled).expect("an aliasing barrier for a texture in a block");
+    }
+
+    /// `VICTORY_POOL_STATS`: textures are counted by their piece's size
+    /// (their class borders as VIctory-NVIDIA ecfa1a6's test), those that
+    /// could lie at multiples of 4 KiB with what they would hold there, and
+    /// a texture that goes is taken out again.
+    #[test]
+    fn textures_are_counted_by_their_piece() {
+        assert_eq!([0, 0x1_0000, 0x1_0001, 0x4_0000, 0x4_0001, 0x10_0000, 0x40_0000, 0x40_0001, u64::MAX].map(class), [0, 0, 1, 1, 2, 2, 3, 4, 4]);
+        let live: [[AtomicU64; 2]; 5] = Default::default();
+        let smaller: [AtomicU64; 3] = Default::default();
+        let read = |live: &[[AtomicU64; 2]; 5], smaller: &[AtomicU64; 3]| {
+            (live.each_ref().map(|c| [c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed)]), smaller.each_ref().map(|c| c.load(Ordering::Relaxed)))
+        };
+        // Two small ones (one could lie at 4 KiB and hold 8 KiB there), a
+        // middle one, a big one.
+        counted(&live, &smaller, 0x1_0000, 0x2000, true);
+        counted(&live, &smaller, 0x1_0000, 0, true);
+        counted(&live, &smaller, 0x8_0000, 0, true);
+        counted(&live, &smaller, 0x100_0000, 0, true);
+        assert_eq!(read(&live, &smaller), ([[2, 0x2_0000], [0, 0], [1, 0x8_0000], [0, 0], [1, 0x100_0000]], [1, 0x1_0000, 0x2000]));
+        // What goes is taken out, with what was told of it.
+        counted(&live, &smaller, 0x1_0000, 0x2000, false);
+        counted(&live, &smaller, 0x100_0000, 0, false);
+        assert_eq!(read(&live, &smaller), ([[1, 0x1_0000], [0, 0], [1, 0x8_0000], [0, 0], [0, 0]], [0, 0, 0]));
     }
 
     #[test]

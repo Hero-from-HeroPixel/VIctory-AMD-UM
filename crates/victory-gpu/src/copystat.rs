@@ -938,6 +938,7 @@ fn log_memory() {
             )
         });
         let (room_rule, counted, counted_bytes, too_big, too_big_bytes) = crate::pool::rules();
+        crate::pool::stats_line();
         tracing::info!(
             "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
              textures (VICTORY_TEXTURE_BLOCK_MB, VICTORY_TEXTURE_PLACE): {t}; {too_big} too big for one made alone since the start \
@@ -950,7 +951,7 @@ fn log_memory() {
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
+        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB; of the first, {} have a newer target at their title memory {:.0} MB",
         targets[0],
         mb(targets[1]),
         targets[10],
@@ -963,6 +964,8 @@ fn log_memory() {
         mb(targets[7]),
         targets[8],
         mb(targets[9]),
+        targets[12],
+        mb(targets[13]),
     );
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \

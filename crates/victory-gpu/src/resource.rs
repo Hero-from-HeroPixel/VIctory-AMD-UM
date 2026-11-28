@@ -1124,6 +1124,32 @@ struct Heap {
     memory: Memory,
 }
 
+/// Whether the `n`th refusal (from 0) is said: the first 8 and every 64th.
+fn refusal_said(n: u64) -> bool {
+    n < 8 || n.is_multiple_of(64)
+}
+
+/// Memory for the title's resource or heap could not be had: named in the
+/// log with its size ([`refusal_said`]). A run that ends for want of commit
+/// (os error 1455) ended with the title's own message and nothing of ours
+/// said which allocation was refused (from foxhound 0.2.0-pre.5, its #9).
+fn refused(what: &str, hr: HRESULT, size: u64, heap: u32, dimension: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Relaxed);
+    if refusal_said(n) {
+        tracing::warn!(
+            what,
+            hresult = format_args!("{:#x}", hr as u32),
+            size,
+            heap_kind = heap,
+            dimension,
+            times = n + 1,
+            "memory for the title could not be had: refused (heap kinds: 1 default, 2 upload, 3 read-back, 4 custom)"
+        );
+    }
+}
+
 pub(crate) extern "system" fn create_heap(
     _: This,
     desc: *const HeapDesc,
@@ -1149,7 +1175,10 @@ pub(crate) extern "system" fn create_heap(
     };
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => {
+            refused("a heap", hr, desc.size, desc.properties.kind, 0);
+            return hr;
+        }
     };
     let heap = Box::new(Heap {
         object: Object::new(&HEAP_FUNCTIONS),
@@ -2353,43 +2382,45 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                // Not used since: the looks pass it by (`used == 0`) until
-                // a use makes its copy again. Kept, it stayed idle and every
-                // look sorted and locked it, finding nothing to let go
-                // (VIctory-NVIDIA 64d4931: a look cost 3 ms after a minute
-                // and 14 ms after 30). The next use stamps it under this lock.
-                r.host.used.store(0, Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
-            // (Its key read here, where the table of textures keeps it alive.)
-            if r.host.placed.load(Relaxed) {
-                placed_idle(placed_key(r), at);
-            }
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+        if let Some(gone) = let_go_copy(at, r, idle_ms, IDLE_FRAMES) {
             went += 1;
-            bytes += host.bytes;
+            bytes += gone;
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+        }
+    }
+    // `VICTORY_HOST_TEXTURE_SWEEP=1`, while the PC is short of memory: the
+    // copies of textures whose title memory is no longer mapped, whatever
+    // the card's rule keeps; a part of the table at each look.
+    if let Some(short_ms) = crate::residency::host_texture_idle_ms() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (mut seen, mut gone_now, mut bytes_now) = (0, 0u64, 0u64);
+        for at in all.range(NEXT.load(Relaxed)..).take(PART).copied() {
+            seen += 1;
+            NEXT.store(if seen == PART { at + 1 } else { 0 }, Relaxed);
+            // SAFETY: as above.
+            let r = unsafe { &*(at as *const Resource) };
+            if let Some(gone) = unmapped_gone(at, r, short_ms, IDLE_FRAMES) {
+                gone_now += 1;
+                bytes_now += gone;
+                if first.is_none() {
+                    first = Some(at);
+                }
+            }
+        }
+        if seen < PART {
+            NEXT.store(0, Relaxed);
+        }
+        went += gone_now;
+        bytes += bytes_now;
+        let all_gone = UNMAPPED_GONE[0].fetch_add(gone_now, Relaxed) + gone_now;
+        let all_bytes = UNMAPPED_GONE[1].fetch_add(bytes_now, Relaxed) + bytes_now;
+        if gone_now > 0 && (all_gone - gone_now).leading_zeros() != all_gone.leading_zeros() {
+            tracing::info!(
+                "host copies of textures whose title memory is no longer mapped, let go while the PC is short (VICTORY_HOST_TEXTURE_SWEEP=1, idle {short_ms} ms), since the start: {all_gone}, {} MB",
+                all_bytes >> 20
+            );
         }
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
@@ -2756,9 +2787,12 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 /// 26,517 copies of filled textures were let go to stay under the card's
 /// line.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn targets_census() -> [u64; 12] {
+pub(crate) fn targets_census() -> [u64; 14] {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut c = [0u64; 12];
+    let mut c = [0u64; 14];
+    // The targets at each address, copied before the textures' lock is
+    // taken, so that the two are never held together.
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -2799,8 +2833,26 @@ pub(crate) fn targets_census() -> [u64; 12] {
         if placed {
             add(10);
         }
+        // The title made a newer target at its memory: what this copy holds
+        // the title no longer draws to there.
+        if superseded(&targets, at, r.data() as u64) {
+            add(12);
+        }
     }
     c
+}
+
+/// Whether the target `at`, whose title memory is at `address`, is no
+/// longer the newest target there ([`TARGETS_AT`], `targets`: the newest is
+/// the last at an address). The sweep never lets a target's host copy go; if
+/// many of them are of targets with a newer one at their memory, the title
+/// holds textures it has done with, and their copies are weight (render-
+/// target copies grew by 717 MB in five minutes of one of our runs). From
+/// VIctory-NVIDIA f2a6aac, where the table holds one target an address.
+#[cfg(windows)]
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn superseded(targets: &std::collections::BTreeMap<u64, Vec<usize>>, at: usize, address: u64) -> bool {
+    targets.get(&address).is_some_and(|there| there.contains(&at) && there.last() != Some(&at))
 }
 
 /// For the memory line: title textures with a host copy the host renders
@@ -2854,6 +2906,76 @@ pub(crate) fn census() -> [u64; 10] {
         }
     }
     count
+}
+
+/// Host copies let go by [`unmapped_gone`] since the start, and their bytes.
+#[cfg(windows)]
+static UNMAPPED_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The host copy of the texture `r` (at `at` in the table of textures) let
+/// go, if it was not used for `idle_ms` and `frames` and nothing but its
+/// title texture holds it (no list, no slot): its bytes. Its next use makes
+/// it again from the title's memory.
+#[cfg(windows)]
+fn let_go_copy(at: usize, r: &Resource, idle_ms: u64, frames: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gone = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+        if idle {
+            // Under the lock: the next use must not find the staging
+            // state of the texture let go (it says "uploaded").
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            // Not used since: the looks pass it by (`used == 0`) until
+            // a use makes its copy again. Kept, it stayed idle and every
+            // look sorted and locked it, finding nothing to let go
+            // (VIctory-NVIDIA 64d4931: a look cost 3 ms after a minute
+            // and 14 ms after 30). The next use stamps it under this lock.
+            r.host.used.store(0, Relaxed);
+            made.take()
+        } else {
+            None
+        }
+    };
+    let (host, _) = gone?;
+    r.host.gone.store(true, Relaxed);
+    // (Its key read here, where the table of textures keeps it alive.)
+    if r.host.placed.load(Relaxed) {
+        placed_idle(placed_key(r), at);
+    }
+    KINDS[2].fetch_add(1, Relaxed);
+    KINDS[3].fetch_add(host.bytes, Relaxed);
+    let bytes = host.bytes;
+    crate::host::retire(host);
+    Some(bytes)
+}
+
+/// [`let_go_copy`] for a placed texture the title fills of whose memory
+/// nothing is mapped any more: the title gave that memory up, and what its
+/// copy holds cannot be asked of it again until it is mapped anew (the copy
+/// is then made again as any let go). Its bytes, if it went.
+#[cfg(windows)]
+fn unmapped_gone(at: usize, r: &Resource, idle_ms: u64, frames: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let used = r.host.used.load(Relaxed);
+    if used == 0
+        || !r.host.placed.load(Relaxed)
+        || !fills(&r.desc)
+        || !crate::host::long_ago(used, idle_ms, frames)
+        || crate::texture::host_wrote(at)
+    {
+        return None;
+    }
+    let len = footprint(&r.desc)?.size;
+    if crate::texture::mapped_bytes(r.data().cast_const(), len as usize) != 0 {
+        return None;
+    }
+    let_go_copy(at, r, idle_ms, frames)
 }
 
 /// Host textures alive (the title's and the twins) and the bytes the host
@@ -3423,7 +3545,10 @@ pub(crate) extern "system" fn create_committed(
     );
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => {
+            refused("a committed resource", hr, info.size, heap.kind, desc.dimension);
+            return hr;
+        }
     };
     hand_out_resource(
         desc,
@@ -3907,7 +4032,11 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// a buffer or a texture with planes. A texture in an XOR mode at a block boundary (as the ocean's height map
+/// in `SW_64KB_R_X`, which the title's CPU reads back) is addressed with the
+/// console's pipes and packers
+/// ([`victory_formats::texture::Layout::configure_xor`]; VIctory-NVIDIA
+/// a231183 and d802607). Uploads of XOR textures stay refused, as theirs.
 #[cfg(windows)]
 pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
@@ -3918,10 +4047,13 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    // The XOR modes' addresses assume a block-aligned start.
+    if at.is_multiple_of(plane.layout.alignment as usize) {
+        plane.layout.configure_xor(crate::console::current().pipes());
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -4394,6 +4526,34 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    /// The layout a texture copied back is tiled with: `SW_4KB_S` is
+    /// addressed anywhere, the XOR modes (`SW_64KB_R_X` of the ocean's height
+    /// map, `SW_64KB_S_X`) only at a 64 KiB boundary (VIctory-NVIDIA d802607).
+    #[test]
+    #[cfg(windows)]
+    fn xor_layouts_are_addressed_at_a_block_boundary() {
+        for (swizzle, bias, addressable) in [
+            (0x105, 0, true),
+            (0x11b, 0, true),
+            (0x11b, 256, false),
+            (0x119, 0, true),
+            (0x119, 4096, false),
+        ] {
+            let desc = ResourceDesc { layout: swizzle, flags: 4, ..texture(256, 256, 41, 1) };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let mut r = std::ptr::null();
+            assert_eq!(
+                create_at_address(std::ptr::null(), at as u64, &desc, 0, std::ptr::null(), &PAGEABLE_IIDS[0], &mut r),
+                object::S_OK
+            );
+            let destination = title_texture(r).map(|(layout, base, extent)| (layout.addressable(), base, extent));
+            assert_eq!(destination, Some((addressable, at, bytes)), "layout {swizzle:#x}, {bias} bytes off");
+            assert_eq!(resource_release(r), 0);
         }
     }
 
@@ -5804,6 +5964,87 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_memory(again).map(|(p, _)| p as u64), Some(at));
         assert_eq!(texture_kind(again), Some((256, 256, 98)));
         assert_eq!(placed_known(at, &blank), Some(again));
+    }
+
+    /// Of the targets at one address the newest is the one shown; the older
+    /// ones are superseded, a target elsewhere or not in the table is not.
+    #[test]
+    fn a_target_with_a_newer_one_at_its_memory_is_superseded() {
+        let mut targets = std::collections::BTreeMap::new();
+        targets.insert(0x1000u64, vec![10usize, 20, 30]);
+        targets.insert(0x2000u64, vec![40usize]);
+        assert!(superseded(&targets, 10, 0x1000) && superseded(&targets, 20, 0x1000));
+        assert!(!superseded(&targets, 30, 0x1000), "the newest one");
+        assert!(!superseded(&targets, 40, 0x2000), "alone at its address");
+        assert!(!superseded(&targets, 10, 0x2000), "not a target at that address");
+        assert!(!superseded(&targets, 10, 0x3000), "no target there");
+        // The newest leaves (a texture leaves the table before it is freed):
+        // the one before it is the newest again.
+        targets.get_mut(&0x1000).unwrap().pop();
+        assert!(!superseded(&targets, 20, 0x1000) && superseded(&targets, 10, 0x1000));
+    }
+
+    /// A refused allocation is named the first eight times and then every
+    /// 64th: a title that asks again and again does not fill the log.
+    #[test]
+    fn refusals_are_said_at_first_and_then_now_and_then() {
+        let said: Vec<u64> = (0..200).filter(|&n| refusal_said(n)).collect();
+        assert_eq!(said, [0, 1, 2, 3, 4, 5, 6, 7, 64, 128, 192]);
+        // Naming one does not panic, whatever the result code.
+        refused("a heap", 0x8007_000Eu32 as HRESULT, 64 << 20, 1, 0);
+        refused("a committed resource", -1, u64::MAX, 4, 3);
+    }
+
+    /// `VICTORY_HOST_TEXTURE_SWEEP`'s rule: the idle host copy of a placed
+    /// texture stays while any of its title memory is mapped, and goes once
+    /// none is; one in use (stamped now, or held by someone) stays; and the
+    /// texture asked for again has a copy again.
+    #[cfg(windows)]
+    #[test]
+    fn the_copy_of_a_texture_whose_memory_is_unmapped_goes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        if crate::host::host().is_none() {
+            return;
+        }
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let at = placed_memory(&desc);
+        let texture = texture_at(at, &desc).unwrap();
+        let this = texture as usize;
+        let r = resource(texture);
+        assert!(r.host.placed.load(Relaxed) && fills(&r.desc));
+        let copy = host_copy(texture).unwrap();
+        let bytes = copy.bytes;
+        // Used long ago (frame 0, the first tenth of a second).
+        r.host.used.store(1, Relaxed);
+        // Its memory is mapped: it stays, whoever holds it.
+        assert_eq!(unmapped_gone(this, r, 0, 0), None);
+        drop(copy);
+        assert_eq!(unmapped_gone(this, r, 0, 0), None, "mapped memory: the card's rule alone decides");
+        assert!(r.host.made.lock().unwrap().is_some());
+        // The title gives the memory up.
+        let whole = placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: the test's own memory, read by no one from here on.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, whole, MEM_DECOMMIT) }, 0);
+        assert_eq!(crate::texture::mapped_bytes(at as *const u8, whole), 0);
+        // Held by someone else (a list, a slot): stays.
+        let held = r.host.made.lock().unwrap().as_ref().map(|(host, _)| host.clone()).unwrap();
+        assert_eq!(unmapped_gone(this, r, 0, 0), None);
+        drop(held);
+        // Used a moment ago: stays for its idle time.
+        r.host.used.store(crate::host::moment(), Relaxed);
+        assert_eq!(unmapped_gone(this, r, 60_000, 0), None);
+        // Idle, unmapped, held by no one: it goes, as the sweep's own do.
+        r.host.used.store(1, Relaxed);
+        let before = UNMAPPED_GONE[0].load(Relaxed);
+        assert_eq!(unmapped_gone(this, r, 0, 0), Some(bytes));
+        assert!(r.host.made.lock().unwrap().is_none());
+        assert_eq!(r.host.used.load(Relaxed), 0);
+        assert!(r.host.gone.load(Relaxed));
+        // (The count is the sweep's, not the rule's.)
+        assert_eq!(UNMAPPED_GONE[0].load(Relaxed), before);
+        // Nothing to let go twice.
+        assert_eq!(unmapped_gone(this, r, 0, 0), None);
     }
 
     /// With a host: a placed resource whose host copy is alive stays; once

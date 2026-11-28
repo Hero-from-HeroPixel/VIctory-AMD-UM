@@ -61,8 +61,45 @@ pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT
         }
         iid => {
             tracing::warn!(iid = ?iid.map(Guid::to_string), "DStorageGetFactory: unknown interface");
-            E_NOINTERFACE
+            no_interface(out)
         }
+    }
+}
+
+/// `IUnknown`.
+const IUNKNOWN: Guid = Guid::new(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+
+/// A failed `QueryInterface`: `*out` null, as COM callers expect; before,
+/// the slot returned `E_NOTIMPL` and left `*out` as it was, which a caller
+/// that only checks the pointer takes for an object (VIctory-NVIDIA 0f0c2ad).
+fn no_interface(out: Out) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: checked non-null; the title passes room for a pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    E_NOINTERFACE
+}
+
+/// The factory's `QueryInterface`: itself for `IUnknown` and the factory's
+/// id. (The ids of the factory's older levels are not public.)
+extern "system" fn query_factory(this: Factory, iid: *const Guid, out: Out) -> HRESULT {
+    // SAFETY: the title passes a GUID (null tolerated).
+    match unsafe { iid.as_ref() } {
+        Some(&iid) if iid == FACTORY || iid == IUNKNOWN => put(out, this.cast_mut().cast()),
+        _ => no_interface(out),
+    }
+}
+
+/// `QueryInterface` of our other objects: itself, with a reference, for
+/// `IUnknown`. (Their interface ids are not public.)
+extern "system" fn query_instance<T>(this: *const Instance<T>, iid: *const Guid, out: Out) -> HRESULT {
+    // SAFETY: as above.
+    match unsafe { iid.as_ref() } {
+        Some(&iid) if iid == IUNKNOWN => {
+            add_ref_instance(this);
+            put(out, this.cast_mut().cast())
+        }
+        _ => no_interface(out),
     }
 }
 
@@ -231,6 +268,25 @@ extern "system" fn create_queue(
     )
 }
 
+/// `IDStorageFactoryX::CreateQueue`: `DSTORAGE_QUEUE_DESC` is the newer
+/// description without its options (the first 0x18 bytes), so the queue
+/// has the default options. Before, the slot failed (VIctory-NVIDIA 0f0c2ad).
+extern "system" fn create_queue_legacy(
+    factory: Factory,
+    desc: *const u8,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: zero is a valid description (null name, no options).
+    let mut full: QueueDesc = unsafe { std::mem::zeroed() };
+    // SAFETY: the title passes a DSTORAGE_QUEUE_DESC, 0x18 bytes.
+    unsafe { desc.copy_to_nonoverlapping((&raw mut full).cast::<u8>(), 0x18) };
+    create_queue(factory, &full, iid, out)
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 ///
 /// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
@@ -259,10 +315,10 @@ fn text(name: *const c_char) -> String {
 }
 
 static FACTORY_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
+    query_factory as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),            // 0x18 (2020: queue creation)
+    create_queue_legacy as *const (),     // 0x18
     open_file as *const (),               // 0x20
     create_status_array as *const (),     // 0x28
     missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
@@ -460,8 +516,10 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
-static FILE_VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
+/// Padded past the slots known, so a later interface's method logs instead
+/// of jumping through whatever follows the table (VIctory-NVIDIA 0f0c2ad).
+static FILE_VTABLE: Methods<12> = Methods([
+    query_instance::<File> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
     missing::<3> as *const (),
@@ -469,6 +527,10 @@ static FILE_VTABLE: Methods<8> = Methods([
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
+    missing::<8> as *const (),
+    missing::<9> as *const (),
+    missing::<10> as *const (),
+    missing::<11> as *const (),
 ]);
 
 // Status arrays.
@@ -506,12 +568,16 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
     done
 }
 
-static STATUS_VTABLE: Methods<5> = Methods([
-    missing::<0> as *const (),
+/// Padded as `FILE_VTABLE`.
+static STATUS_VTABLE: Methods<8> = Methods([
+    query_instance::<StatusArray> as *const (),
     add_ref_instance::<StatusArray> as *const (),
     release::<StatusArray> as *const (),
     is_complete as *const (),   // 0x18
     status_result as *const (), // 0x20
+    missing::<5> as *const (),
+    missing::<6> as *const (),
+    missing::<7> as *const (),
 ]);
 
 // Queues.
@@ -580,7 +646,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Read)>,
-    statuses: VecDeque<(u64, Status)>,
+    statuses: VecDeque<(u64, Notice)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
@@ -938,7 +1004,8 @@ impl Lanes {
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(status) => lane.statuses.push_back((seq, Notice::Status(status))),
+                Command::Signal(signal) => lane.statuses.push_back((seq, Notice::Signal(signal))),
             }
         }
         lane.flush();
@@ -965,20 +1032,31 @@ impl Lane {
         self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
+    /// Writes the status entries, and signals the fences, whose earlier
+    /// reads have all finished.
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some((_, notice)) = self.statuses.pop_front() else {
                 return;
             };
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
+            let status = match notice {
+                Notice::Status(status) => status,
+                // A fence closes the failure window too: a status entry
+                // reports failures since the "previous status entry or
+                // fence" (`IDStorageStatusArrayX::GetHResult`).
+                Notice::Signal(signal) => {
+                    signal_later(signal);
+                    continue;
+                }
+            };
             if stream_log::on() {
                 let at = stream_log::now();
                 stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
@@ -1065,6 +1143,7 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+    Signal(Signal),
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1148,7 +1227,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     let reads = || {
         commands.iter().filter_map(|c| match c {
             Command::Read(read) => Some(read),
-            Command::Status(_) => None,
+            Command::Status(_) | Command::Signal(_) => None,
         })
     };
     let (mut to_pages, mut filled, mut empty) = (0, 0, 0);
@@ -1266,6 +1345,55 @@ impl Traced {
     }
 }
 
+/// What completes in queue order once every earlier read is done.
+enum Notice {
+    Status(Status),
+    Signal(Signal),
+}
+
+/// A fence to signal (the title's `ID3D12Fence`), holding a reference on it.
+struct Signal {
+    fence: usize,
+    value: u64,
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        // ID3D12Fence::Release.
+        com::<extern "system" fn(usize) -> u32>(self.fence, 0x10)(self.fence);
+    }
+}
+
+/// Method `slot` (byte offset) of one of the title's COM objects (a D3D12
+/// fence).
+fn com<F: Copy>(object: usize, slot: usize) -> F {
+    assert_eq!(size_of::<F>(), size_of::<usize>());
+    // SAFETY: a live COM object: its first field is its method table, which
+    // has the slot.
+    unsafe { std::mem::transmute_copy(&*(*(object as *const *const usize)).add(slot / 8)) }
+}
+
+/// Fences are signalled on a thread of ours, in the order their turns come,
+/// not under the scheduler's lock: a signal runs what GPU queues held behind
+/// the fence (VIctory-NVIDIA 0f0c2ad).
+fn signal_later(signal: Signal) {
+    static LINE: OnceLock<std::sync::mpsc::Sender<Signal>> = OnceLock::new();
+    let line = LINE.get_or_init(|| {
+        let (line, signals) = std::sync::mpsc::channel::<Signal>();
+        let _ = std::thread::Builder::new()
+            .name("dstorage signals".into())
+            .spawn(move || {
+                for signal in signals {
+                    // ID3D12Fence::Signal; the reference goes with `signal`.
+                    com::<extern "system" fn(usize, u64) -> HRESULT>(signal.fence, 0x50)(signal.fence, signal.value);
+                }
+            });
+        line
+    });
+    // Without the thread the signal is dropped, and its reference with it.
+    let _ = line.send(signal);
+}
+
 /// A status entry to write, holding a reference on its array.
 struct Status {
     array: Array,
@@ -1314,6 +1442,20 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     add_ref_instance(array);
     let enqueued = stream_log::now();
     queue(this, Command::Status(Status { array, index, enqueued }));
+}
+
+/// `EnqueueSignal`: the fence is signalled with `value` "when all requests
+/// enqueued before the fence complete" ([`Notice`]). Before, the slot was a
+/// logged stub, so a CPU or GPU wait on the fence hung (VIctory-NVIDIA
+/// 0f0c2ad).
+extern "system" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64) {
+    if fence.is_null() {
+        return;
+    }
+    let fence = fence as usize;
+    // ID3D12Fence::AddRef; the `Signal` releases it.
+    com::<extern "system" fn(usize) -> u32>(fence, 0x08)(fence);
+    queue(this, Command::Signal(Signal { fence, value }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -1770,19 +1912,26 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
-    missing::<0> as *const (),
+/// Padded past them, so a later interface's method (`IDStorageQueueX1`'s
+/// `EnqueueSetEvent` at 0x60) logs instead of jumping through whatever
+/// follows the table (VIctory-NVIDIA 0f0c2ad).
+static QUEUE_VTABLE: Methods<16> = Methods([
+    query_instance::<Queue> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
     enqueue_request as *const (), // 0x18
     enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
+    enqueue_signal as *const (),  // 0x28
     submit as *const (),          // 0x30
     missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
     close as *const (),           // 0x40
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
     missing::<11> as *const (),   // 0x58 (2020: queue info)
+    missing::<12> as *const (),   // 0x60 (X1: event)
+    missing::<13> as *const (),
+    missing::<14> as *const (),
+    missing::<15> as *const (),
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -2424,6 +2573,118 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    /// A D3D12 fence of ours, as the title's device makes it.
+    fn d3d12_fence() -> usize {
+        type CreateFence = extern "system" fn(usize, u64, u32, *const [u8; 16], *mut usize) -> HRESULT;
+        let mut device = std::ptr::null();
+        let version = victory_gpu::device::CHECKED_VERSION;
+        assert_eq!(
+            victory_gpu::device::create(std::ptr::null(), &version, &victory_gpu::device::IID, &mut device),
+            S_OK
+        );
+        let device = device as usize;
+        // ID3D12Fence.
+        let iid = victory_gpu::object::guid(0x0a753dcf, 0xc4d8, 0x4b91, [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76]);
+        let mut fence = 0;
+        assert_eq!(com::<CreateFence>(device, 0x120)(device, 0, 0, &iid, &mut fence), S_OK);
+        fence
+    }
+
+    fn completed(fence: usize) -> u64 {
+        com::<extern "system" fn(usize) -> u64>(fence, 0x40)(fence)
+    }
+
+    /// The tables reach past every slot a title is known to call, so a newer
+    /// method (the queue's 0x60) logs and fails instead of jumping through
+    /// what follows them (VIctory-NVIDIA 0f0c2ad).
+    #[test]
+    fn method_tables_are_padded() {
+        assert!(QUEUE_VTABLE.0.len() >= 16);
+        assert!(FILE_VTABLE.0.len() >= 12);
+        assert!(STATUS_VTABLE.0.len() >= 8);
+        let queue = new_queue(1);
+        let set_event: extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = call(queue, 0x60);
+        assert_eq!(set_event(queue, std::ptr::null_mut()), E_NOTIMPL);
+        let array = status_array(1);
+        let last: extern "system" fn(*mut c_void) -> HRESULT = call(array, 0x38);
+        assert_eq!(last(array), E_NOTIMPL);
+        void(queue, 0x40);
+    }
+
+    /// EnqueueSignal sets the fence once every request enqueued before it is
+    /// done, in queue order, and closes the failure window as a status entry
+    /// does: the failure before the fence is not the next entry's
+    /// (VIctory-NVIDIA 0f0c2ad).
+    #[test]
+    fn a_signal_is_set_once_the_reads_before_it_are_done() {
+        let data = pattern(64);
+        let (_dir, file) = file_with(&data);
+        let fence = d3d12_fence();
+        let (queue, array) = (new_queue(0), status_array(1));
+        let signal: extern "system" fn(*mut c_void, usize, u64) = call(queue, 0x28);
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 0, 16));
+        // Past the end of the file: fails.
+        let mut bad = [0u8; 16];
+        enqueue(queue, &request(0, bad.as_mut_ptr().cast(), 16, file, 1 << 20, 16));
+        signal(queue, fence, 5);
+        enqueue_status(queue, array, 0);
+        assert_eq!(completed(fence), 0, "not before the submit");
+        void(queue, 0x30);
+        let start = Instant::now();
+        while completed(fence) < 5 {
+            assert!(start.elapsed() < Duration::from_secs(10), "never signalled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(out, data[..16]);
+        assert_eq!(wait(array, 0), S_OK);
+        void(queue, 0x40);
+        com::<extern "system" fn(usize) -> u32>(fence, 0x10)(fence);
+    }
+
+    /// The legacy CreateQueue (factory 0x18) takes the description without
+    /// options; QueryInterface answers for IUnknown and nulls `*out`
+    /// otherwise, and so does DStorageGetFactory for an unknown id
+    /// (VIctory-NVIDIA 0f0c2ad).
+    #[test]
+    fn the_legacy_queue_creation_and_query_interface() {
+        let data = pattern(64);
+        let (_dir, file) = file_with(&data);
+        let create: extern "system" fn(*mut c_void, *const u8, *const Guid, Out) -> HRESULT = call(factory(), 0x18);
+        // DSTORAGE_QUEUE_DESC: source type, capacity, priority, name.
+        let mut desc = [0u8; 0x18];
+        desc[8..10].copy_from_slice(&64u16.to_le_bytes());
+        desc[16..].copy_from_slice(&(c"old".as_ptr() as usize).to_le_bytes());
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), desc.as_ptr(), std::ptr::null(), &mut queue), S_OK);
+        let array = status_array(1);
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 0, 16));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, data[..16]);
+
+        type Query = extern "system" fn(*mut c_void, *const Guid, Out) -> HRESULT;
+        let other = Guid::new(1, 2, 3, [4; 8]);
+        for object in [factory(), queue, array, file] {
+            let mut found = std::ptr::null_mut();
+            assert_eq!(call::<Query>(object, 0)(object, &IUNKNOWN, &mut found), S_OK);
+            assert_eq!(found, object);
+            let mut found = object;
+            assert_eq!(call::<Query>(object, 0)(object, &other, &mut found), E_NOINTERFACE);
+            assert!(found.is_null(), "a failed QueryInterface nulls its out pointer");
+        }
+        let mut found = factory();
+        assert_eq!(call::<Query>(found, 0)(found, &FACTORY, &mut found), S_OK);
+        assert_eq!(found, factory());
+        let mut f = factory();
+        assert_eq!(DStorageGetFactory(&other, &mut f), E_NOINTERFACE);
+        assert!(f.is_null());
+        void(queue, 0x40);
+        void(queue, 0x10); // the reference QueryInterface took
     }
 
     #[test]

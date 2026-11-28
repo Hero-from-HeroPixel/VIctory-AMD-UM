@@ -932,16 +932,24 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that host heap instance (`id`) still exists.
+/// Gives back all of a list's runs of dynamic slots (title heap, host heap
+/// id, first, count), where the heap and its host heap still stand: the table of heaps is read once, and each host heap's map
+/// is locked once for a stretch of runs in it, not once a run (a list of
+/// the world holds hundreds). From MTrv0/VIctory-AMD-UM#1.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
+pub(crate) fn release_dynamic_all(runs: &[(usize, u64, u32, u32)]) {
+    if runs.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(id, first, n);
+    for stretch in runs.chunk_by(|a, b| a.0 == b.0) {
+        let heap = stretch[0].0;
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_all(stretch.iter().map(|&(_, id, first, n)| (id, first, n)));
+        }
     }
 }
 

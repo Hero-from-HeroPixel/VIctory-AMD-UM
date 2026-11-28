@@ -38,16 +38,43 @@ settings `scripts\play.ps1` sets.
 
 | | Frame | Memory |
 |---|---|---|
-| Ray tracing off, standing still | 55-60 ms (17-18 fps) | 28-32 GB private, 11-12 GB on the card |
-| Ray tracing on (`-RayTracing`) | about 88 ms (11 fps) | the same |
+| Ray tracing off, walking (7,000-9,000 draws) | 47-52 ms (19-21 fps), 9 frames in 10 under 58 ms | 28-30 GB private, 11-12 GB on the card |
+| Ray tracing off, standing still | about 40 ms (25 fps) | the same |
+| Ray tracing on (`-RayTracing`) | about 88 ms (11 fps), not measured again since the changes below | the same |
 | Menus, loading screens | 33 ms (30 fps) | |
 
 It was 70-73 ms a frame (14 fps) on this PC with the settings of the fork it
 started from. What sets the frame is the one thread that prepares and submits
-the title's work to the card (about 50 of the 56 ms); the card is busy about
-40 ms of a frame and has room.
+the title's work to the card (about 40 of the 50 ms); the card is busy about
+two thirds of a frame and has room. The figures are from runs of 4 to 6
+minutes on routes that differ, read from the log's frame lines after the first
+minute in the world; they are not a benchmark.
 
 Fixed here:
+
+- **Black flags, walls, clothes and road details, some for good, some until you
+  moved nearer or further.** Small textures lie several to a 4 KiB block of
+  title memory. When the title wrote a view of one, the views of its neighbours
+  were taken to be of memory given to something else, and their slots were made
+  empty and left out of the texture queue; a slot shaders pick by index stayed
+  black until the title wrote it again. About 18,000 slots a run. They are now
+  brought up to date from title memory instead (15 MB of uploads a run).
+  `VICTORY_STALE_TEXTURES=start` is the rule as it was.
+- **Frames of 100 to 230 ms in stretches while moving.** The title's physical
+  memory was one section of 6.1 GiB mapped as about 100,000 views of a page,
+  and a Windows worker that rebuilds large pages walks every view of a section
+  for each page it moves. `scripts\play.ps1` now sets `VICTORY_SECTION_MB=256`:
+  sections of 256 MB. Five runs with it had no frame sample over 100 ms; six
+  without had six. Found and patched by ral-gamer.
+- **Where the layer departed from the console's interface:** a size query that
+  read every resource description after the first 8 bytes off; methods we have
+  not written answering with a status where the caller expects a value or a
+  structure; a queue table two methods short; newer device and list interfaces
+  refused though their methods were there; a 32-bit wait that ignored its mask;
+  three of the console's sampler address modes handed to the host as they were.
+  None of these was known to show in the picture.
+- **A texture slot picked by index could be taken as uploaded** when another
+  draw had uploaded only its smaller levels (about 100 slots a run).
 
 - **Props, plants and trees missing in a band of distance (about 10-20 m), with
   flickering shadows there.** A level-of-detail list that does not begin on 16
@@ -73,9 +100,12 @@ What is known to be wrong:
   black patches on shaded walls; `-RayTracing` therefore keeps the traced light
   within a band of the stand-in's estimate (`VICTORY_AMBIENT_RT=0.7,1.5`), which
   covers it and does not mend it. White specks show indoors.
+- **Some vehicles are wrong in full sun too:** a body or a box painted black
+  where it has a colour, and panels missing (doors, a hood). Seen on a van, a
+  pickup and a utility truck; not understood yet.
 - Black triangles hang from the open rear doors of some vans.
-- Frames get longer for stretches while the title streams as you move.
-- **Memory is tight on 32 GB:** under 1.5 GB of commit is left in play, and a
+- A few black surfaces are still seen now and then; most are gone (see above).
+- **Memory is tight on 32 GB:** 0.2 to 1.3 GB of commit is left in play, and a
   run ends when the system refuses more. Every megabyte in the card's memory is
   charged as commit too. Restart Windows before a long session, or give it a
   page file of 32 GB or more.
@@ -86,7 +116,13 @@ Measured and not worth it on this PC, so left off: `VICTORY_PORT_CBV`,
 `VICTORY_PORT_GUARD`, `VICTORY_PORT_JOURNAL`, `VICTORY_WIDE_SPIN`,
 `VICTORY_LANE_CORE`, `VICTORY_WIDE_THREADS`, `VICTORY_WRITTEN_VIEWS`,
 `VICTORY_PORT_RT`, a bigger share of the card for windows
-(`VICTORY_WINDOWS_BAR_PCT`). Mapping title pages lazily, as another project
+(`VICTORY_WINDOWS_BAR_PCT`). `VICTORY_SLOT_EVICT` (letting go of idle textures
+that descriptor slots still show, from another fork) freed nothing here: the
+title shows its textures through heaps its shaders pick from by index, and
+which of those slots are read is not known. The title's two "load a pipeline
+compiled ahead of time" calls are refused, and need not be written: it then
+creates every one of those pipelines the usual way (28,000 a run, checked by
+the shaders' own marks). Mapping title pages lazily, as another project
 does, would save little here: 85 % of the views the card's page mappings make
 are touched, and a mapping call takes 3 to 8 microseconds in play.
 
@@ -102,6 +138,10 @@ is read.
 | `-Safe` | Without the newer, faster ways: the first thing to try when something is wrong |
 | `VICTORY_PORT_CONSTANTS=1` (set) | The title's 185 MB graphics heap is read by the card where the title writes it |
 | `VICTORY_CARD_BUFFERS_MIN_MB=2` (set) | Buffers from 2 MiB are compared on the card instead of on the processor |
+| `VICTORY_SECTION_MB=256` (set) | The title's physical memory in sections of that many MB (`0`: one section, as before; 256 or more with the setting above) |
+| `VICTORY_STALE_TEXTURES=start` | The rule for textures packed into one block as it was before 2026-11-27 (slots made empty); `0`: no slot is ever taken to be stale |
+| `VICTORY_VRAM_BUDGET_MB=<n>` | No more than that of the card's memory taken as the budget; less on the card is less commit, and textures held back. Not measured here |
+| `VICTORY_RECHECK_LATE=<frames>` | Uploaded textures picked by index are looked at again for as long as they are shown, for a texture the title fills late |
 | `VICTORY_PANEL=1` | The run's numbers on the picture (F3 shows and hides it): frame and submitting time, the card, its memory by kind, processor cores, and what is left to commit |
 | `VICTORY_AB=<seconds>,<switch>,...` | Flips the named switches within one run and reports each phase (diagnostics builds) |
 | `VICTORY_MAP_CENSUS=1` | The title's page-mapping calls by who asked for them, and whether the views they make are ever touched |
@@ -128,11 +168,63 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
 Build with `--features diagnostics`: without it the memory lines and most of
-the switches in the table above are not in the executable. The layer logs to
-the console; to keep a run, add `*>&1 | Tee-Object target\<name>.log`.
+the switches in the table above are not in the executable.
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+
+### Taking a log of a run
+
+The layer logs to the console. To keep a run, send it to a file as well:
+
+```powershell
+scripts\play.ps1 -Exe <path of your copy's executable> *>&1 | Tee-Object target\myrun.log
+```
+
+With switches, they go before the `*>&1`:
+
+```powershell
+scripts\play.ps1 -Exe <path> -More @{VICTORY_PANEL='1'} *>&1 | Tee-Object target\myrun.log
+```
+
+A log worth sending:
+
+- **One thing changed at a time.** `play.ps1` drops `VICTORY_...` values left
+  over in the window, so a run has the script's settings and what `-More`
+  names; if it dropped any, the log's first line names them.
+- **Ten minutes, of them several in the open world**, on a route you can walk
+  again. The first minute in the world is loading and is left out when frame
+  times are read. Close the game by its window; the last lines say how it ended.
+- **What you saw and when, by the clock.** "A black wall on screen from 22:24:45
+  to 22:25:45, gone on walking nearer" can be found in a log; "some black
+  textures" cannot. The log's times are UTC. A screenshot helps.
+- **The PC:** card and its memory, driver version, processor, RAM, the size of
+  the page file, and the commit of the build (`git rev-parse --short HEAD`).
+- **Do not build or run tests while the game runs.** On 32 GB the compiler takes
+  the commit the title needs, and the run ends with "The paging file is too
+  small".
+
+Windows PowerShell writes the file as UTF-16, with the console's line breaks
+inside long lines. To read or search it:
+
+```powershell
+Get-Content target\myrun.log | Set-Content -Encoding utf8 target\myrun.txt
+Select-String -Path target\myrun.log -Pattern ' ERROR ', 'method not implemented', 'device removed'
+Select-String -Path target\myrun.log -Pattern 'ms/frame \(' | Select-Object -Last 20
+```
+
+The lines that say most, each printed every few seconds:
+
+| Line | What to read in it |
+|---|---|
+| `N fps, M ms/frame (P preparing ... D draws/frame` | The frame. Compare only samples alike in draws: 9,000 draws cost more than 5,000 |
+| `... MB left to commit` | How near the run is to its end: it ends when the system refuses more. Here it falls to 200-400 MB at its lowest and the run lasts |
+| `textures picked by index, the queue: ...` | Textures waiting; at its end, the slots brought up to date in place of made empty |
+| `the card's clock per frame` | How busy the card is, and whether it waits behind us or for the title |
+| `dropped N without a host pipeline` | Draws left out. With ray tracing off, 100 to 300 a frame are the structure builder's and are meant |
+
+A log holds the paths of your folders (your user name among them) and the
+names of the title's shaders, no game data. Look through it before you post it.
 
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
@@ -214,6 +306,12 @@ here.
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
+- **trustno1-coder/VIctory-NVIDIA**: the prelude pool, the card budget, slot
+  eviction and other ports named in the commits.
+- **ral-gamer**: the title's physical memory in sections, and the trace of the
+  Windows worker that showed why it is needed.
+- **[skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack)**:
+  read for its memory work; what of it is here came by way of VIctory-NVIDIA.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

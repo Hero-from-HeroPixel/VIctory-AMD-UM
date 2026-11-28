@@ -12,7 +12,10 @@
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
-//! effects (frame generation) are refused.
+//! effects the title asks for (frame generation) are refused. A diagnostics
+//! build generates frames itself from the upscale's depth and motion
+//! vectors with `VICTORY_FIDELITYFX_FRAMEGEN=1` (`victory_gpu::external::
+//! Recording::frame_generation_inputs`).
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -236,6 +239,15 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    #[cfg(feature = "diagnostics")]
+    if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+        && matches!(mode.as_str(), "1" | "4")
+    {
+        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+            Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
+            Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+        }
+    }
     Ok(())
 }
 
@@ -639,6 +651,9 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     let output = dispatch.resources[6].resource.cast::<Object>();
+    // Depth and motion as the title names them, for frame generation.
+    #[cfg(feature = "diagnostics")]
+    let title = *dispatch;
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
@@ -704,6 +719,12 @@ fn record_dispatch(
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
+        #[cfg(feature = "diagnostics")]
+        list.frame_generation_inputs(
+            title.resources[1].resource.cast::<Object>().cast_const(),
+            title.resources[2].resource.cast::<Object>().cast_const(),
+            frame_inputs(&title, ctx.creation.description.flags),
+        );
     } else {
         once!(
             warn,
@@ -712,6 +733,26 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// What frame generation needs of an upscaling (`settings` in the order of
+/// `ffxDispatchDescUpscale` after the output size: sharpening, sharpness,
+/// frame time, pre-exposure, reset, camera, flags) and its context's
+/// creation `flags`.
+#[cfg(feature = "diagnostics")]
+fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+    let f = |i: usize| f32::from_bits(d.settings[i]);
+    victory_gpu::external::FrameInputs {
+        render: d.render_size,
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        frame_time_ms: f(2),
+        reset: d.settings[4] & 0xff != 0,
+        camera: [f(5), f(6), f(7), f(8)],
+        flags,
+        depth_desc: d.resources[1].description,
+        motion_desc: d.resources[2].description,
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -825,6 +866,37 @@ mod tests {
             resolver.classify("amd_fidelityfx_loader_xbox.dll", &symbol),
             None
         );
+    }
+
+    /// Frame generation reads the upscale's constants from their places in
+    /// the description.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn frame_generation_reads_the_upscales_constants() {
+        let mut settings = [0u32; 10];
+        for (i, v) in [(2, 33.3f32), (5, 0.1), (6, 1000.0), (7, 1.2), (8, 1.0)] {
+            settings[i] = v.to_bits();
+        }
+        settings[4] = 1;
+        let mut resources = [Resource { resource: null_mut(), description: [0; 8], state: 0 }; 7];
+        resources[1].description[1] = 7;
+        resources[2].description[1] = 9;
+        let d = DispatchUpscale {
+            header: header(DISPATCH_UPSCALE, null_mut()),
+            list: null_mut(),
+            resources,
+            jitter: [0.25, -0.5],
+            motion_scale: [1920.0, 1080.0],
+            render_size: [1920, 1080],
+            upscale_size: [3840, 2160],
+            settings,
+        };
+        let f = frame_inputs(&d, 0x29);
+        assert_eq!(f.render, [1920, 1080]);
+        assert_eq!((f.jitter, f.motion_scale), ([0.25, -0.5], [1920.0, 1080.0]));
+        assert_eq!((f.frame_time_ms, f.reset, f.flags), (33.3, true, 0x29));
+        assert_eq!(f.camera, [0.1, 1000.0, 1.2, 1.0]);
+        assert_eq!((f.depth_desc[1], f.motion_desc[1]), (7, 9));
     }
 
     #[test]

@@ -30,7 +30,13 @@ mirrored on the card, and what each copy costs.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands (2026-11-27)
+## Where it stands (2026-11-28)
+
+**After updating to this build the first start is long:** two fixes changed
+what the shader translator writes, so every shader is translated again and the
+driver makes its pipelines anew. Leave it standing until the picture is whole
+(the frame line's "being made" reaches 0), or run `victory shaders` and
+`victory warm --used` first (under "How to run it").
 
 Tested on one machine only: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, Radeon
 RX 9070 XT 16 GB. Series X profile, 3840x2160 output, in the open world, with the
@@ -38,7 +44,7 @@ settings `scripts\play.ps1` sets.
 
 | | Frame | Memory |
 |---|---|---|
-| Ray tracing off, walking (7,000-9,000 draws) | 47-52 ms (19-21 fps), 9 frames in 10 under 58 ms | 28-30 GB private, 11-12 GB on the card |
+| Ray tracing off, walking (7,000-9,000 draws) | 50-55 ms (18-20 fps), 9 frames in 10 under 63 ms | 25-27 GB private in one run of 7 minutes with the settings of 2026-11-28 (28-30 GB before them) |
 | Ray tracing off, standing still | about 40 ms (25 fps) | the same |
 | Ray tracing on (`-RayTracing`) | about 88 ms (11 fps), not measured again since the changes below | the same |
 | Menus, loading screens | 33 ms (30 fps) | |
@@ -46,11 +52,40 @@ settings `scripts\play.ps1` sets.
 It was 70-73 ms a frame (14 fps) on this PC with the settings of the fork it
 started from. What sets the frame is the one thread that prepares and submits
 the title's work to the card (about 40 of the 50 ms); the card is busy about
-two thirds of a frame and has room. The figures are from runs of 4 to 6
+two thirds of a frame and has room. The figures are from runs of 4 to 7
 minutes on routes that differ, read from the log's frame lines after the first
-minute in the world; they are not a benchmark.
+minute in the world; they are not a benchmark. Eighteen runs of 2026-11-28
+(`scripts\test-runs.ps1`) had no error, no lost device and no run ended for
+want of memory; the frame did not get shorter that day, the memory did.
 
 Fixed here:
+
+- **Purple plants and bluish blotches in shade (2026-11-28).** Without the
+  ray-tracing structure builder the title's rays walked structures that were
+  never built, and its screen probes turned what they found into violet
+  light. Such rays now miss (`VICTORY_BVH_MISS=1`, set by `scripts\play.ps1`
+  without `-RayTracing`; from VIctory-NVIDIA).
+- **Less memory held on the card (2026-11-28):** host copies of textures whose
+  title memory is no longer mapped are let go (16,000 of them, 2.3 GB, in
+  seven minutes); texture blocks are 8 MiB, so a block that empties is given
+  back; small textures lie at multiples of 4 KiB in their block, where 54,000
+  of them held 3.5 GB in pieces of 64 KiB and now hold 0.9. The blocks of 8
+  MiB ended a run at its start before: the host refuses an aliasing barrier
+  for a texture too big for a block, which is no longer asked for.
+- **Two faults of the shader translator (2026-11-28):** a division whose
+  quotient was not a number overrode a zero numerator or an infinite
+  denominator, and a select on a mask held as a number did not ask for the
+  console's 32 lanes on a card whose waves are 64 wide. Whether either showed
+  in the picture is not known.
+- **The ocean's height map could not be copied back to the title** (its
+  texture layout was not addressed): "a texture copied back could not be
+  tiled" was in the log of the runs before, once each, and is in none since.
+- **Smaller (2026-11-28):** a cancelled asynchronous call could complete
+  another call's block; the storage queue's table was short of its last
+  methods; the lists of a split submission kept their descriptor slots until
+  the title reset them; the statistics panel ended the run at once on
+  processors with two kinds of cores; `victory warm` marked pipelines it had
+  left out as made.
 
 - **Black flags, walls, clothes and road details, some for good, some until you
   moved nearer or further.** Small textures lie several to a 4 KiB block of
@@ -108,13 +143,25 @@ What is known to be wrong:
   Three runs since, 40 minutes in all, without one.
 - Black triangles hang from the open rear doors of some vans.
 - A few black surfaces are still seen now and then; most are gone (see above).
+- **The whole picture flickers for a split second now and then.** It was
+  there before the changes of 2026-11-28 too. It is not in the frames the
+  layer renders (every frame of two runs was compared with its neighbours:
+  none differed from both in a quarter of the picture), and making every present wait for the display
+  (`VICTORY_VSYNC=1`) did not end it. Not explained.
+- **A few frames of 160 to 530 ms in every run of some minutes,** which the
+  frame line's mean hides; the log's `frame times:` line now counts them.
+- Faces at a middle distance show green or wrong textures at times.
 - **Memory is tight on 32 GB:** 0.2 to 1.3 GB of commit is left in play, and a
   run ends when the system refuses more. Since 2026-11-28 `scripts\play.ps1`
-  holds less on the card (dead texture copies let go, texture blocks of 8 MiB
-  that are given back, small textures packed at 4 KiB): 26.6 GB of private
-  bytes at most in a run of 7 minutes where the run before had 29.5. Every megabyte in the card's memory is
-  charged as commit too. Restart Windows before a long session, or give it a
-  page file of 32 GB or more.
+  holds less on the card (see "Fixed here"): 26.6 GB of private bytes at most
+  in a run of 7 minutes where the run before had 29.5; what is left to commit
+  did not rise with it in that run, and longer runs are still to be made.
+  Every megabyte in the card's memory is charged as commit too. Restart
+  Windows before a long session, or give it a page file of 32 GB or more.
+- **Small textures at multiples of 4 KiB were turned off once,** after the card
+  was lost twice on 2026-11-25 with them; the likely cause was mended since
+  and two runs (11 minutes) had no loss. If a run ends with "host GPU device
+  removed", run with `-More @{VICTORY_POOL_SMALL='0'}` and report it.
 - The first run of a new build stutters while the driver makes pipelines
   (`victory warm` makes them ahead), and the world takes long to load in.
 
@@ -294,7 +341,8 @@ If the run ends in its first second with `no amd_fidelityfx_upscaler_dx12.dll
 there`, the folder named is not the one the files are in (the message says
 which folder was looked in).
 
-**Frame generation** (`-FrameGen`, the diagnostics build only) is AMD's
+**Frame generation** (`-FrameGen`; in a build without diagnostics too since
+2026-11-28, with `VICTORY_FIDELITYFX_FRAMEGEN=1`) is AMD's
 FidelityFX frame generation on the host: the title asks for none. It takes
 the depth and the motion vectors of the title's own FSR upscale and presents
 through AMD's proxy swap chain, which puts one generated frame between two
@@ -304,9 +352,11 @@ counts the generated frames every 300 presents. What to know:
 - It needs `-Fsr4K` (it turns `quality` on if you name none) and an RGBA8
   swap chain, which is what this fork presents with.
 - It turns `VICTORY_THIN` off, so the real frames underneath are slower than
-  without it. One run on the machine above: 74.7 ms a real frame at 7,700
-  draws with frame generation (so about 27 frames a second shown), against 47
-  to 57 ms without. Measured once; not a comparison on one route.
+  without it. Two runs on the machine above: 74.7 ms a real frame at 7,700
+  draws and 70.3 ms at 6,300 with frame generation (so 27 to 28 frames a
+  second shown), against 47 to 57 ms without. Not a comparison on one route.
+  The statistics panel (`VICTORY_PANEL=1`) says "X2 FG" while frames are
+  generated.
 - The real rate here is far below what the technique is meant for: expect
   artefacts in fast motion and about one real frame more of delay to your
   input.

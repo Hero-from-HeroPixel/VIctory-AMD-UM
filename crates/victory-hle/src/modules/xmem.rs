@@ -1662,9 +1662,20 @@ pub(crate) fn lift_thread() {
 
 /// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
 /// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// Under Wine `1` leaves it off and `force` turns it on, as there (the title
+/// did not start with it under vkd3d-proton).
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| port_wanted(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref(), on_wine()));
     *ON
+}
+
+/// Whether the switch's value turns the port on: `1` not under Wine, `force` anywhere.
+fn port_wanted(value: Option<&str>, wine: bool) -> bool {
+    match value.map(str::trim) {
+        Some("force") => true,
+        Some("1") => !wine,
+        _ => false,
+    }
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:

@@ -60,6 +60,15 @@ want of memory; the frame did not get shorter that day, the memory did.
 
 Fixed here:
 
+- **On Linux the title stayed at its first black screen (2026-11-28, night).**
+  Under Proton with vkd3d-proton (an RX 7800 XT on RADV) the settings of
+  `scriptsplay.ps1` never got to the intro: 13 draws a frame for three
+  minutes and no sound. The cause was the title's graphics heap read by the
+  card in place (`VICTORY_PORT_CONSTANTS=1`); without it the same PC played,
+  at about 53 ms a frame at 6,400 draws. The layer now leaves that setting
+  off by itself under Wine. Found by a tester on CachyOS, who ran both. **Not
+  run on Linux with this change yet**: until a build with it, start with
+  `VICTORY_PORT_CONSTANTS=0` there.
 - **Less memory held by the layer's own lists (2026-11-28, night).** A list the
   layer records the title's work into keeps its command memory when it is
   reset, and lists waited 64 landed submissions before they were used again:
@@ -236,7 +245,7 @@ is read.
 | `-RayTracing` | The title's own ray-traced indirect light, kept in a band of the stand-in's estimate; about a third slower |
 | `-Safe` | Without the newer, faster ways: the first thing to try when something is wrong |
 | `-Fsr4K native`, `ultra`, `quality`, `balanced`, `performance` | AMD's FSR 4 on the host, from the full output size down to half of it a side (under "FSR 4 upscaling and frame generation") |
-| `VICTORY_PORT_CONSTANTS=1` (set) | The title's 185 MB graphics heap is read by the card where the title writes it |
+| `VICTORY_PORT_CONSTANTS=1` (set) | The title's 185 MB graphics heap is read by the card where the title writes it. Left off under Wine or Proton, where the title did not start with it (`force` turns it on there) |
 | `VICTORY_CARD_BUFFERS_MIN_MB=2` (set) | Buffers from 2 MiB are compared on the card instead of on the processor |
 | `VICTORY_SECTION_MB=256` (set) | The title's physical memory in sections of that many MB (`0`: one section, as before; 256 or more with the setting above) |
 | `VICTORY_HOST_TEXTURE_SWEEP=1` (set) | Host copies of textures whose title memory is no longer mapped go after a second while the PC is short of memory (`0`: only by the card's own rule) |

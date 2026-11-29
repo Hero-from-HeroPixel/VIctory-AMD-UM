@@ -72,10 +72,48 @@ const MOST: u64 = 512 << 20;
 /// and windows of title memory in the title's 32-bit graphics memory, view
 /// memory that is one stretch of a section, used in place); unset or
 /// anything else: off, everything as before.
+///
+/// Under Wine `1` leaves it off and `force` turns it on: with vkd3d-proton
+/// (Proton-CachyOS, an RX 7800 XT on RADV, 2026-11-28) the heap opened over
+/// the title's memory and the title then never left its first black screen
+/// (13 draws a frame for three minutes, no sound after the first command);
+/// with the port off the same PC played. What the card reads and writes in
+/// place there is not known to be the title's own pages.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        let value = std::env::var("VICTORY_PORT_CONSTANTS").ok();
+        let wine = on_wine();
+        let on = switched_on(value.as_deref(), wine);
+        if wine && !on && value.as_deref().map(str::trim) == Some("1") {
+            tracing::warn!(
+                "renderer port 1 is left off under Wine (VICTORY_PORT_CONSTANTS=1): with vkd3d-proton the title did not start with it; \
+                 VICTORY_PORT_CONSTANTS=force turns it on all the same"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the switch's value turns the port on: `1` not under Wine, `force` anywhere.
+/// (The same rule is in `victory_hle`'s `xmem`, for its half.)
+fn switched_on(value: Option<&str>, wine: bool) -> bool {
+    match value.map(str::trim) {
+        Some("force") => true,
+        Some("1") => !wine,
+        _ => false,
+    }
+}
+
+/// Whether we run under Wine (its ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in ntdll, always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -314,6 +352,15 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under Wine the usual value leaves the port off; `force` is for trying it there.
+    #[test]
+    fn the_switch_is_off_under_wine_unless_forced() {
+        assert!(switched_on(Some("1"), false) && switched_on(Some(" 1 "), false));
+        assert!(!switched_on(Some("1"), true), "on under Wine, where the title did not start with it");
+        assert!(switched_on(Some("force"), true) && switched_on(Some("force"), false));
+        assert!(!switched_on(None, false) && !switched_on(Some("0"), false) && !switched_on(Some("0"), true) && !switched_on(Some(""), false));
+    }
 
     /// Only the title's 32-bit memory is asked for.
     #[test]

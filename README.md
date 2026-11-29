@@ -44,7 +44,7 @@ settings `scripts\play.ps1` sets.
 
 | | Frame | Memory |
 |---|---|---|
-| Ray tracing off, walking (7,000-9,000 draws) | 50-55 ms (18-20 fps), 9 frames in 10 under 63 ms | 25-27 GB private in one run of 7 minutes with the settings of 2026-11-28 (28-30 GB before them) |
+| Ray tracing off, walking (7,000-9,000 draws) | 50-55 ms (18-20 fps), 9 frames in 10 under 63 ms | 23-25 GB private in one run of 7 minutes with the settings of the evening of 2026-11-28 (25-27 GB that afternoon, 28-30 GB before) |
 | Ray tracing off, standing still | about 40 ms (25 fps) | the same |
 | Ray tracing on (`-RayTracing`) | about 88 ms (11 fps), not measured again since the changes below | the same |
 | Menus, loading screens | 33 ms (30 fps) | |
@@ -60,6 +60,36 @@ want of memory; the frame did not get shorter that day, the memory did.
 
 Fixed here:
 
+- **Less memory held by the layer's own lists (2026-11-28, night).** A list the
+  layer records the title's work into keeps its command memory when it is
+  reset, and lists waited 64 landed submissions before they were used again:
+  1,550 to 1,720 of them were alive, behind 174 blocks of 32 MB. They wait 16
+  now (`VICTORY_BURY_LAG=16`, set by `scriptsplay.ps1`): about 1,000 alive,
+  119 blocks, and 24.6 GB of private bytes at most in a run of 7 minutes where
+  the run before had 26.6; the frame the same, no lost device. One run of 7
+  and one of 13 minutes; a longer one is still to be made. Found by mcpeace
+  (RX 7800 XT) and orelha (RX 9070 XT) in the Whiplash research corpus.
+- **With ray tracing, every second frame was long (2026-11-28, night).** The
+  submitting thread waited 40 to 49 ms for one small fill of upload memory
+  until the card had landed everything. Without that wait
+  (`VICTORY_PORT_RT=1`, set with `-RayTracing`) the frames come evenly: a
+  tenth of them over 93 to 115 ms where it was 144 to 166, in an A/B run
+  standing still. There are hardly more frames for it (92 ms a frame in the
+  mean where it was 95): with ray tracing the card sets the frame. Found on
+  this fork by orelha.
+- **A save of the old layout could lose a part (2026-11-28, night).** When a
+  save made by an older build was moved to the present layout and one of its
+  files could not be read just then (another program held it), the rest was
+  moved and the old folder removed. Now nothing is moved until all of it can
+  be read. Found by skygabe and FBF on other lines of the project. Checked
+  by a test; no save here was of the old layout.
+- **On Intel processors the title could end at a `clzero` (2026-11-28,
+  night).** The instruction is emulated where the processor lacks it; a line
+  in a page that is read-only until its first write (the write watch keeps
+  the title's pages so) was taken for not writable and reported as an illegal
+  instruction. Found by skygabe, FBF and Chief Broseph (on an i7-13700K).
+  Checked by a test only: this PC's processor has the instruction, so **it
+  has not run with the game here; a report from an Intel PC is welcome.**
 - **Black sand under water, and sound that cut in and out (2026-11-28,
   evening).** The title's indirect mesh draws carry their group count in the
   first of three numbers, and the clamp that guards them multiplied all three;
@@ -163,9 +193,11 @@ What is known to be wrong:
 - Faces at a middle distance show green or wrong textures at times.
 - **Memory is tight on 32 GB:** 0.2 to 1.3 GB of commit is left in play, and a
   run ends when the system refuses more. Since 2026-11-28 `scripts\play.ps1`
-  holds less on the card (see "Fixed here"): 26.6 GB of private bytes at most
-  in a run of 7 minutes where the run before had 29.5; what is left to commit
-  did not rise with it in that run, and longer runs are still to be made.
+  holds less on the card and in its own lists (see "Fixed here"): 24.6 GB of
+  private bytes at most in a run of 7 minutes, where it was 26.6 that afternoon
+  and 29.5 before; what is left to commit did not rise with it (0.4 GB at the
+  lowest), and a run of 13 minutes reached 29 GB as textures came in: longer
+  runs are still to be made.
   Every megabyte in the card's memory is charged as commit too. Restart
   Windows before a long session, or give it a page file of 32 GB or more.
 - **Small textures at multiples of 4 KiB were turned off once,** after the card
@@ -486,6 +518,11 @@ here.
 - **hashcat**: AMD FidelityFX frame generation on the host's upscaled frames
   (`-FrameGen`), got working on this project by porting **SlaktarnVI**'s
   implementation of frame generation.
+- **The Whiplash research corpus** (the project's shared notes of findings):
+  **mcpeace** and **orelha** for the lists' command memory and, orelha, the
+  wait with ray tracing, measured on this fork; **skygabe**, **FBF** and
+  **Chief Broseph** for the save that lost a part and the `clzero` on guarded
+  pages.
 - **ral-gamer**: the title's physical memory in sections, and the trace of the
   Windows worker that showed why it is needed.
 - **[skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack)**:

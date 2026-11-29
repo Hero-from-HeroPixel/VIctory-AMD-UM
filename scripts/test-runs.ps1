@@ -190,6 +190,48 @@ $runs = @(
        About = 'With -RayTracing: four times as many pages may be brought in for the ray walkers (the 2,048 allowed were all taken in 32 of 34 samples of the last ray-tracing run, and 120-131 pages a frame had no copy).'
        Do = 'The same route as in "rtanswer".'
        Look = 'White specks against "rtanswer". Does the game stall or end (memory)?' }
+    # The runs for what was ported from another fork on 2026-11-28, midnight (-Run gray). Everything
+    # ported that changes behaviour is OFF unless set; the first run sets nothing but the new lines.
+    @{ Name = 'graybase'; Minutes = 6; Extra = $true; Gray = $true
+       More = @{ VICTORY_THREAD_CPU = '1' }
+       About = 'Nothing new turned on: the new lines only (where the submitting thread stands, its preparing split further, a line for every frame of 100 ms or more, our buffers alive by kind). The baseline for the runs after it.'
+       Do = 'A minute standing where you load, then the usual walk and a drive past traffic. Remember the route: "cardkb", "cast" and "flipup" take it again.'
+       Look = 'Anything wrong that was right before (nothing should differ from the last build).' }
+    @{ Name = 'cuts'; Minutes = 8; Extra = $true; Gray = $true
+       More = @{ VICTORY_AB = '20,VICTORY_KNOWN_FIRST,VICTORY_RETIRE_ONCE,VICTORY_RESET_ASIDE' }
+       About = 'Three small cuts to the submitting thread''s own work, each on and off in turns of 20 s (eight combinations, 160 s a round): refreshes known to copy nothing set aside first, a repeated retire let go at once, list resets left to the helper thread.'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place (traffic and people in view) with the camera still for the whole run: the turns are compared.'
+       Look = 'Anything flashing, missing or black as the turns change every 20 s.' }
+    @{ Name = 'cutsall'; Minutes = 8; Extra = $true; Gray = $true
+       More = @{ VICTORY_KNOWN_FIRST = '1'; VICTORY_RETIRE_ONCE = '1'; VICTORY_RESET_ASIDE = '1'; VICTORY_PRESIZE = '1'; VICTORY_CARD_DIRTY_LIST = '1' }
+       About = 'All five cuts on for the whole run: does the picture stay right and the game hold while moving.'
+       Do = 'The usual route with a drive, the sea or a shore once and indoors once.'
+       Look = 'Anything wrong that was right in "graybase": objects stale or frozen in place, textures wrong, a crash.' }
+    @{ Name = 'cardkb'; Minutes = 6; Extra = $true; Gray = $true
+       More = @{ VICTORY_CARD_BUFFERS_MIN_KB = '64' }
+       About = 'The title''s buffers from 64 KiB up keep their copy in the card''s memory (now: from 2 MiB), so the submitting thread no longer snapshots and compares 42-44 MB a frame of them (about 3 ms). Its price is card memory, which counts as commit: watch "left to commit".'
+       Do = 'The same route as "graybase".'
+       Look = 'Textures arriving late or black (the card fuller), stalls, the game ending (memory).' }
+    @{ Name = 'cast'; Minutes = 6; Extra = $true; Gray = $true
+       More = @{ VICTORY_ALIAS_CAST = '1' }
+       About = 'The title''s packed light (written as whole numbers, read as colours) is read in place through a format cast, not copied into a buffer and a second texture at every change: about 0.3-0.5 GB less card memory by estimate. A test on this card showed the cast gives the right values.'
+       Do = 'The same route as "graybase"; look at the sky, at light bouncing indoors and at shaded sides of buildings and cars.'
+       Look = 'The sky, ambient and bounced light, reflections: the same as in "graybase"? Anything black, rainbow-coloured or blocky.' }
+    @{ Name = 'flipup'; Minutes = 6; Extra = $true; Gray = $true
+       More = @{ VICTORY_FLIP_AFTER_UPLOAD = '1' }
+       About = 'A texture slot keeps its old texture until the new one''s upload has run (at most 8 s), where it could show a copy nothing had been put in yet: textures black for a moment while streaming.'
+       Do = 'The same route as "graybase", and drive fast through parts of the map you have not been in today (streaming).'
+       Look = 'Textures black for a moment as they stream in: fewer than in "graybase"? Textures staying blurry or old for longer than before?' }
+    @{ Name = 'thinmore'; Minutes = 5; Extra = $true; Gray = $true
+       More = @{ VICTORY_AB = '20,VICTORY_THIN_MORE' }
+       About = 'Ten threads translating the title''s draw lists in place of eight, on and off in turns of 20 s. The eight are 72-89 % busy and the submitting thread stands 5-12 ms a frame; whether it stands at lists is what "graybase" says.'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place with the camera still for the whole run.'
+       Look = 'Does the picture run smoother or rougher every 20 s?' }
+    @{ Name = 'pack'; Minutes = 5; Extra = $true; Gray = $true
+       More = @{ VICTORY_BUDGET_PACK = '1' }
+       About = 'Each list''s small indirect budget is a slot of a shared buffer, not a 64 KiB buffer of its own: up to about 95 MB less commit.'
+       Do = 'The usual walk and a drive past traffic.'
+       Look = 'Objects missing or flickering (props, plants, crowds: they are drawn by indirect draws).' }
 )
 
 if ($List) {
@@ -214,6 +256,7 @@ $wanted = if ($Run -contains 'all') { $runs | Where-Object { -not $_.Extra } | F
     elseif ($Run -contains 'next') { $runs | Where-Object { $_.Next } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'corpus') { $runs | Where-Object { $_.Corpus } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'fixes') { $runs | Where-Object { $_.Fixes } | ForEach-Object { $_.Name } }
+    elseif ($Run -contains 'gray') { $runs | Where-Object { $_.Gray } | ForEach-Object { $_.Name } }
     else { $Run }
 $unknown = $wanted | Where-Object { $_ -notin $names }
 if ($unknown) { Write-Host "No run named $($unknown -join ', '). The runs: $($names -join ', ')."; exit 1 }

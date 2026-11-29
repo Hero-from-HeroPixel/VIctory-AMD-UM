@@ -192,7 +192,15 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order. A part at a time.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
+        // A tree's range says nothing of its length, so this grew a page at
+        // a time on every refresh's thread: with `VICTORY_PRESIZE` room is
+        // made once, at the first note, for as many pages as there can be,
+        // up to [`WRITTEN_ROOM`].
+        let presize = crate::host::cuts::presize();
         self.each(first, last, |p, w| {
+            if presize && out.capacity() == 0 {
+                out.reserve(last.saturating_sub(first).min(WRITTEN_ROOM));
+            }
             out.push((p, w));
             true
         });
@@ -227,6 +235,10 @@ impl Notes {
         held
     }
 }
+
+/// The most pages a range of the journal makes room for at once (64 KiB of
+/// them, `VICTORY_PRESIZE`).
+const WRITTEN_ROOM: usize = 4096;
 
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking (then each part
@@ -4058,6 +4070,7 @@ pub(crate) fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let _fault = crate::timeline::span("a fault looked at");
+        crate::threadcpu::count(crate::threadcpu::HANDLER);
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
@@ -4131,6 +4144,7 @@ pub(crate) fn install() {
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
+                crate::threadcpu::count(crate::threadcpu::OPENED);
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]

@@ -42,6 +42,14 @@ $specific = @{
     rtanswer  = @{ Must = @('bvh trace summary'); Not = @('shader does not translate'); Show = @('bvh trace summary', 'pages that had no copy', 'faults in all', 'waited for flights, per frame') }
     rtanswer0 = @{ Must = @('bvh trace summary'); Show = @('bvh trace summary', 'pages that had no copy', 'faults in all', 'waited for flights, per frame') }
     rtfaults  = @{ Must = @('bvh trace summary'); Show = @('bvh trace summary', 'pages that had no copy', 'faults in all', 'waited for flights, per frame') }
+    graybase  = @{ Must = @('the submitting thread''s frame: worked', 'memory by owner (MB)'); Show = @('the submitting thread''s frame: worked', 'translation behind the title''s submits', 'preparing split further per frame', 'memory by owner (MB)', 'slow frame (VICTORY_THREAD_CPU)') }
+    cuts      = @{ Must = @('the submitting thread''s small cuts per frame'); Show = @('the submitting thread''s small cuts per frame', 'the submitting thread''s frame: worked') }
+    cutsall   = @{ Must = @('the submitting thread''s small cuts per frame'); Show = @('the submitting thread''s small cuts per frame', 'the submitting thread''s frame: worked', 'host lists alive') }
+    cardkb    = @{ Show = @('host copies in the card''s memory', 'preparing split further per frame', 'memory by owner (MB)') }
+    cast      = @{ Must = @('read in place by a cast where the host can (VICTORY_ALIAS_CAST=1)'); Show = @('(VICTORY_ALIAS_CAST): ', 'read from that texture by a copy on the host', 'memory by owner (MB)') }
+    flipup    = @{ Show = @('slots shown late that waited for their texture''s upload') }
+    thinmore  = @{ Must = @('translation behind the title''s submits'); Show = @('translation behind the title''s submits', 'the submitting thread''s frame: worked') }
+    pack      = @{ Show = @('host lists alive', 'memory by owner (MB)') }
 }
 # In no run.
 $never = @(

@@ -1934,17 +1934,22 @@ pub(crate) extern "system" fn create_placed_srv(
 /// a new shape was a table entry kept for the run from then on (6.3 GB an
 /// hour later).
 ///
-/// Textures are left as they are (a few thousand shapes; their resource
-/// loses the filler in `texture_at`). `VICTORY_PLACED_FILLER=1`: nothing is
-/// taken out, as before.
+/// Of a texture view only words 1 and 13 of the resource go (their resource
+/// loses them in `texture_at` too); its view words stay (word 9 is a real
+/// field there). Lean run: of 4,489 texture shapes 1,755 were left without
+/// the two.
+/// `VICTORY_PLACED_FILLER=1`: nothing is taken out, as before.
 fn without_filler(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
     const BUFFER: u32 = 1;
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if resource[0] != BUFFER || *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+    if *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
         return;
     }
     resource[1] = 0;
     resource[13] = 0;
+    if resource[0] != BUFFER {
+        return;
+    }
     desc[9] = 0;
     if !unordered {
         desc[3] = 0;
@@ -2418,8 +2423,9 @@ mod tests {
     }
 
     /// Buffer views that differ only in what the title's stack left in the
-    /// filler words are one view; a texture's words stay, and so does word 3
-    /// of an unordered view (its first element's upper half).
+    /// filler words are one view; a texture's view words stay (only its
+    /// resource's filler goes), and so does word 3 of an unordered view
+    /// (its first element's upper half).
     #[test]
     fn filler_words_make_no_other_buffer_view() {
         if std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1") {
@@ -2430,7 +2436,14 @@ mod tests {
         let (texture, view) = (resource, desc);
         let mut same = (texture, view);
         without_filler(false, &mut same.0, &mut same.1);
-        assert_eq!(same, (texture, view), "not a buffer");
+        let mut blank = texture;
+        (blank[1], blank[13]) = (0, 0);
+        assert_eq!(same, (blank, view), "not a buffer: the resource's filler only");
+        let mut other = texture;
+        (other[1], other[13]) = (0x7ffa, 0xbb);
+        let mut other = (other, view);
+        without_filler(true, &mut other.0, &mut other.1);
+        assert_eq!(other, (blank, view), "a texture's filler makes no other view");
         resource[0] = 1;
         let mut a = (resource, desc);
         without_filler(false, &mut a.0, &mut a.1);
@@ -2454,7 +2467,8 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // (Its filler words 1 and 13 empty: a placed view loses them.)
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),

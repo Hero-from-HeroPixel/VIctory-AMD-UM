@@ -2138,6 +2138,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        crate::resource::cast::bound();
         if !compute
             && let Some(mask) = self.sample_mask
             && mask != u64::MAX
@@ -3487,8 +3488,12 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room {
+                // (Or one whose host copy is made and waits for this upload:
+                // `descriptor::host::upload_made_when_full`.)
                 let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                    && heap.handle(index).is_some_and(|handle| {
+                        host.texture_slot_made_from(index, handle) || host.texture_slot_copy_made(handle)
+                    });
                 if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
@@ -3548,6 +3553,18 @@ impl State {
                     continue;
                 }
             };
+            // A view read in place by a cast (`crate::resource::cast`): the
+            // texture shaders write, as below; no copy of the placed one.
+            if let Some(View::Shader(_, desc)) = &placed
+                && crate::resource::cast::shown_in_place(resource, desc.map(|d| d[0]))
+            {
+                if let Some(view) = &view {
+                    readable(list, sampled.kind, view, true);
+                }
+                at_once();
+                host.texture_slot_done(index, write, None);
+                continue;
+            }
             let texture = crate::resource::host_resource(resource);
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
@@ -6524,7 +6541,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, written: bool) {
         }
     }
     match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
+        (View::Shader(resource, desc), ResourceType::Srv) => {
+            // Such a view read in place, where the host can view that
+            // texture in the view's format (`crate::resource::cast`).
+            if crate::resource::cast::read(list, *resource as This, desc.map(|d| d[0])) {
+                return;
+            }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
@@ -6575,6 +6597,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, written: bool) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            crate::resource::cast::written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);

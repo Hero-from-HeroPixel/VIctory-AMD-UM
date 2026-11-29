@@ -183,6 +183,11 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Whether [`alias`] made a copy buffer for placed texture `placed`.
+pub(crate) fn alias_buffer_made(placed: This) -> bool {
+    THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|map| map.contains_key(&(placed as usize)))
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -941,6 +946,13 @@ impl PreludeUpload {
         } else {
             self.staging.note_held();
         }
+        // The first: slots that wait to show this host copy until it holds
+        // something (`descriptor::host::flip_after_upload`) wait for this
+        // submission. (Set with the switch off too: a few atomics.)
+        if self.copy.uploaded_by.load(Relaxed) == 0 {
+            let by = crate::resource::uploaded_by_now(crate::host::submissions().0, crate::queue::queued());
+            let _ = self.copy.uploaded_by.compare_exchange(0, by, std::sync::atomic::Ordering::AcqRel, Relaxed);
+        }
         Some(first_upload)
     }
 
@@ -1294,6 +1306,7 @@ impl Staging {
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::threadcpu::spent_since(crate::threadcpu::TEXTURES, whole);
         read
     }
 

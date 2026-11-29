@@ -269,14 +269,17 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    let began = Instant::now();
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        stood(EMPTY, began);
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        stood(if LISTS_UNTRANSLATED.load(Relaxed) { LISTS } else { STANDING }, began);
                         if out.timed_out() {
                             break;
                         }
@@ -335,6 +338,9 @@ impl<W: Work> Lane<W> {
             // A present comes behind everything given before it.
             None => !shows || *number == first || !super::forces(),
         });
+        // (Whether the line stands at lists not translated yet, for
+        // [`STOOD`]: none of the heads is free and one is such a submission.)
+        LISTS_UNTRANSLATED.store(ready.is_none() && folded, Relaxed);
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
@@ -620,6 +626,11 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        let kind = match self {
+            Job::Run(..) | Job::Joined(..) => None,
+            Job::Present(..) => Some(BUSY_PRESENTS),
+            _ => Some(BUSY_OTHER),
+        };
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -686,7 +697,12 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let us = began.elapsed().as_micros() as u64;
+        STATS[BUSY].fetch_add(us, Relaxed);
+        if let Some(kind) = kind {
+            STATS[kind].fetch_add(us, Relaxed);
+        }
+        crate::threadcpu::spent_since(crate::threadcpu::LANE_WORKED, began);
     }
 }
 
@@ -701,7 +717,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -714,6 +730,33 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// Of [`BUSY`]: microseconds in presents, and in signals and waits met.
+const BUSY_PRESENTS: usize = 11;
+const BUSY_OTHER: usize = 12;
+
+/// Since the last frame-rate line, microseconds our thread stood with
+/// nothing to do: with nothing in the line (it waits for the title), at a
+/// submission whose lists are not translated yet (`crate::list::thin`), at
+/// a fence or a value in memory. With what it worked ([`BUSY`]) they are its
+/// whole frame: which of them is the most says where the frame waits.
+static STOOD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const EMPTY: usize = 0;
+const LISTS: usize = 1;
+const STANDING: usize = 2;
+/// The last look found nothing free and a submission not translated yet at
+/// the head of a queue.
+static LISTS_UNTRANSLATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Our thread stood as `at` ([`STOOD`]) from `began` until now.
+fn stood(at: usize, began: Instant) {
+    STOOD[at].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let what = match at {
+        EMPTY => crate::threadcpu::LANE_EMPTY,
+        LISTS => crate::threadcpu::LANE_LISTS,
+        _ => crate::threadcpu::LANE_FENCES,
+    };
+    crate::threadcpu::spent_since(what, began);
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -861,6 +904,7 @@ fn room(queued: u64) {
         let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        crate::threadcpu::spent_since(crate::threadcpu::ROOM, began);
     }
 }
 
@@ -931,6 +975,7 @@ pub(super) fn present(
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    crate::threadcpu::spent_since(crate::threadcpu::AT_PRESENT, began);
 }
 
 /// For the frame-rate line.
@@ -953,6 +998,19 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let stood = STOOD.each_ref().map(|s| s.swap(0, Relaxed) as f64 / 1000.0 / frames);
+    tracing::info!(
+        "the submitting thread's frame: worked {:.1} ms, stood {:.1} ms with nothing in the line (the title had not submitted), \
+         {:.1} ms at lists not translated yet (VICTORY_THIN), {:.1} ms at fences and values in memory; of the work {:.1} ms \
+         submissions, {:.1} presents, {:.1} signals and waits met",
+        ms(BUSY),
+        stood[EMPTY],
+        stood[LISTS],
+        stood[STANDING],
+        ms(BUSY) - ms(BUSY_PRESENTS) - ms(BUSY_OTHER),
+        ms(BUSY_PRESENTS),
+        ms(BUSY_OTHER)
     );
 }
 
@@ -1103,6 +1161,26 @@ mod tests {
         look(&lane);
         assert!(MARKS.take().is_empty());
         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+    }
+
+    /// What our thread stands at is counted where it belongs, and a look
+    /// that finds a head not free that is no untranslated submission says
+    /// so ([`LISTS_UNTRANSLATED`]: the test's jobs never fold).
+    #[test]
+    fn standing_is_counted_by_what_the_line_stands_at() {
+        let before = STOOD.each_ref().map(|s| s.load(Relaxed));
+        stood(LISTS, Instant::now() - Duration::from_millis(5));
+        stood(EMPTY, Instant::now() - Duration::from_millis(2));
+        let after = STOOD.each_ref().map(|s| s.load(Relaxed));
+        // (Other tests' lines may add meanwhile: at least, never less.)
+        assert!(after[LISTS] - before[LISTS] >= 5_000);
+        assert!(after[EMPTY] - before[EMPTY] >= 2_000);
+        let lane = Lane::new();
+        let f = fence();
+        lane.push(1, [T::Wait(f, 1)]);
+        LISTS_UNTRANSLATED.store(true, Relaxed);
+        look(&lane);
+        assert!(!LISTS_UNTRANSLATED.load(Relaxed), "a fence is no list to translate");
     }
 
     fn fence() -> usize {

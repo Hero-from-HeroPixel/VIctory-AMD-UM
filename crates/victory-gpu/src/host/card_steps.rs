@@ -422,7 +422,13 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // name a list twice.
     let mut steps = Vec::new();
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        let deferred = list.deferred();
+        // (Grown a step at a time otherwise: `VICTORY_PRESIZE`.)
+        if super::cuts::presize() {
+            does.reserve(deferred.copies.len());
+            steps.reserve(deferred.copies.len());
+        }
+        for (i, step) in deferred.copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -661,6 +667,8 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        let _plan = super::prepsplit::CardPlan::begin();
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -669,7 +677,11 @@ impl Host {
             (line.written.clone(), copies(&line))
         };
         let looked = crate::timeline::span("steps on the card: whether in the way");
+        #[cfg(feature = "diagnostics")]
+        super::prepsplit::card(super::prepsplit::C_IN_WAY);
         blocked_by(&written, runs, false)?;
+        #[cfg(feature = "diagnostics")]
+        super::prepsplit::card(super::prepsplit::C_COPIED);
         let read = copied_read(&copies, runs);
         looked.end();
         let taken = if read {
@@ -691,8 +703,12 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen: what they do");
+        #[cfg(feature = "diagnostics")]
+        super::prepsplit::card(super::prepsplit::C_DOES);
         let (does, steps) = does_of(written, runs);
         spent.next("steps on the card: chosen: the plan");
+        #[cfg(feature = "diagnostics")]
+        super::prepsplit::card(super::prepsplit::C_PLAN);
         let by_order = placed_order();
         let chosen = plan(&does, stage(), by_order, &mut None);
         if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
@@ -709,6 +725,8 @@ impl Host {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
+        #[cfg(feature = "diagnostics")]
+        super::prepsplit::card(super::prepsplit::C_HOLDERS);
         let mut writers = {
             let line = line();
             let mut all = writers(&line.line);
@@ -796,6 +814,8 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
+        #[cfg(feature = "diagnostics")]
+        super::prepsplit::card(super::prepsplit::C_LIST);
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };

@@ -16,6 +16,8 @@ use crate::object::{
     guid,
 };
 
+pub(crate) mod cast;
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -1266,6 +1268,10 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// The submission after which the first upload of title memory into it
+    /// in a list has run (0: none claimed yet). A slot shown late waits for
+    /// it ([`HostTexture::upload_ran`]).
+    pub(crate) uploaded_by: std::sync::atomic::AtomicU64,
     /// Made whole from the store (`crate::texstore`): its levels below the
     /// first one title memory holds, until a list copies them; then how
     /// many levels the copy put in (its views show them).
@@ -1274,6 +1280,8 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// The formats it was made castable to (`cast::castable`); empty for most.
+    pub(crate) cast: &'static [u32],
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1822,7 +1830,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1853,9 +1861,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
+        let mut cast: &'static [u32] = &[];
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture_as(&r.desc.from_level(base), r.host.state, clear, false, Some(&mut cast)),
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1873,11 +1882,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        // (A castable texture starts in the common layout: the common state.)
+        let state = if cast.is_empty() {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        } else {
+            0
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.cast = cast;
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -3021,9 +3036,11 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_by: Default::default(),
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            cast: &[],
         }
     }
 
@@ -3048,9 +3065,11 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_by: Default::default(),
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            cast: &[],
         }
     }
 }
@@ -3133,24 +3152,17 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 }
 
 /// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
-}
-
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// without the console's layout and flags. `reserved`: without memory of
+/// its own, to be given tiles level by level (`crate::tiles`). With `cast`, a texture of the
+/// kind `cast::castable` names is made castable if the host makes it so:
+/// the formats are put there, and the texture starts in the common state.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
+    cast: Option<&mut &'static [u32]>,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -3230,7 +3242,17 @@ fn host_texture_as(
     // here, and shown as a piece of a block is ([`crate::pool::made_alone`]).
     let too_big = crate::pool::take_too_big();
     let mut texture: Option<ID3D12Resource> = None;
-    let made = if reserved {
+    let castable = match cast {
+        Some(cast) if !reserved => self::cast::castable(host, &heap, &d, clear_value.as_ref()).map(|(t, list)| {
+            *cast = list;
+            t
+        }),
+        _ => None,
+    };
+    let made = if let Some(t) = castable {
+        texture = Some(t);
+        Ok(())
+    } else if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
@@ -4358,6 +4380,68 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     Table(f)
 };
 
+#[cfg(windows)]
+impl HostTexture {
+    /// Whether an upload of title memory into it has run on the card once
+    /// the submissions up to `finished` have: one sent ahead on the copy
+    /// queue that is done, or one in a list whose submission has ended
+    /// (`crate::descriptor::host::flip_after_upload`).
+    pub(crate) fn upload_ran(&self, finished: u64) -> bool {
+        let by = self.uploaded_by.load(std::sync::atomic::Ordering::Acquire);
+        crate::texture::ahead::done(self) || upload_ran_by(by, finished)
+    }
+}
+
+/// [`HostTexture::upload_ran`] of a list's upload: `by` is the submission
+/// after which it has run (0: none claimed), `finished` the newest of which
+/// all before it have finished.
+#[cfg(any(windows, test))]
+fn upload_ran_by(by: u64, finished: u64) -> bool {
+    by != 0 && by <= finished
+}
+
+/// What [`HostTexture::uploaded_by`] is set to by an upload claimed at a
+/// submission's steps now: `begun` submissions begun and `queued` ones the
+/// title made that the host has not begun. The one whose steps these are is
+/// at most one past them, so waiting for it is never too early (here it is
+/// counted in `begun` already: the wait is a submission longer than it
+/// need be, which costs a slot a frame at most).
+#[cfg(any(windows, test))]
+pub(crate) fn uploaded_by_now(begun: u64, queued: u64) -> u64 {
+    begun + queued + 1
+}
+
+/// Of title texture `this`'s host copy, if one is made: whether its contents
+/// come from title memory ([`fills`]) and whether an upload into it has run
+/// with the submissions up to `finished` ([`HostTexture::upload_ran`]).
+/// Neither made here nor counted as a use, so the sweep may let it go as
+/// before (`crate::descriptor::host::flip_after_upload` asks every pass).
+#[cfg(windows)]
+pub(crate) fn copy_filled(this: This, finished: u64) -> Option<(bool, bool)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (copy, _) = made.as_ref()?;
+    Some((copy.filled, copy.upload_ran(finished)))
+}
+
+/// The resource [`texture_at`] made for a texture placed at `address` with
+/// the description `desc`, if it has made one: never made here, and not
+/// marked as handed out (a look, not a use: [`placed_let_go`] may free it).
+#[cfg(windows)]
+pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|found| found.0 as This)
+}
+
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
     let heap = HeapProperties {
@@ -4399,6 +4483,22 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A first upload counts as run only once a submission at or past the
+    /// one that carries it has finished; none claimed never does.
+    #[test]
+    fn an_upload_has_run_once_its_submission_finished() {
+        assert!(!upload_ran_by(0, 0));
+        assert!(!upload_ran_by(0, u64::MAX));
+        let by = uploaded_by_now(41, 0);
+        assert_eq!(by, 42);
+        assert!(!upload_ran_by(by, 41));
+        assert!(upload_ran_by(by, 42));
+        assert!(upload_ran_by(by, 50));
+        // With submissions the title made that the host has not begun, later.
+        assert!(!upload_ran_by(uploaded_by_now(41, 3), 42));
+        assert!(upload_ran_by(uploaded_by_now(41, 3), 45));
+    }
 
     // Slot eviction's tests: from the VIctory-NVIDIA line (8fc2254), there
     // from skornuta's memory stack (57fb136, GPL-3.0).

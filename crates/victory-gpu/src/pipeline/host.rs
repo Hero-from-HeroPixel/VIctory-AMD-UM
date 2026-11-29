@@ -431,13 +431,26 @@ pub(crate) static FORMULA_TABLE: [victory_shader::emit::TableUint16; 7] = {
 /// Whether the formula pass ([`FORMULA_HASH`]) gets its second pipeline,
 /// translated for its views of 16-bit unsigned integers, which runs where
 /// exactly such views are bound ([`formula_views_fit`]); on unless
-/// `VICTORY_FORMULA_INTEGER=0` (the plain pipeline only, as before).
+/// `VICTORY_FORMULA_INTEGER=0` (the plain pipeline only, as before). Only
+/// with `VICTORY_HALF_VIEWS=0`: otherwise the plain translation is the
+/// integer one.
 pub(crate) fn formula_integer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_FORMULA_INTEGER").is_none_or(|v| v != "0");
         if !on {
             tracing::info!("VICTORY_FORMULA_INTEGER=0: the face formula pass reads its 16-bit integer views as halves");
+        }
+        // With halves moved through table places as integers (on unless
+        // `VICTORY_HALF_VIEWS=0`) its plain translation already moves these
+        // views' 16 bits as they are, and the host shows a float view there
+        // as its unsigned twin: a second form, run only where all seven are
+        // unsigned, would add nothing but a translation and a pipeline.
+        if on && victory_shader::emit::half_views() {
+            tracing::info!(
+                "the face formula pass needs no integer pipeline of its own: halves move through its table views as integers (VICTORY_HALF_VIEWS=0: it has one)"
+            );
+            return false;
         }
         on
     })

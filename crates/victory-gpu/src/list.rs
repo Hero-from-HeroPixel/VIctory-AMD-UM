@@ -1040,6 +1040,170 @@ fn unlike(dst: This, src: This) -> bool {
 #[cfg(windows)]
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A texture's shape for [`clip_to_destination`]: its DXGI format,
+/// width, height, depth or array size, levels and whether it is 3D.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    format: u32,
+    width: u64,
+    height: u32,
+    depth_or_array: u32,
+    levels: u32,
+    volume: bool,
+}
+
+impl Shape {
+    /// The width, height and depth of subresource `sub`, in texels.
+    fn level(&self, sub: u32) -> [u64; 3] {
+        let level = sub % self.levels.max(1);
+        let depth = if self.volume { (u64::from(self.depth_or_array) >> level).max(1) } else { 1 };
+        [(self.width >> level).max(1), (u64::from(self.height) >> level).max(1), depth]
+    }
+}
+
+/// Whether a texture to texture copy whose region does not fit its
+/// destination level is cut to what fits (`VICTORY_COPY_CLIP=0`: passed
+/// on whole, as before; on by default, as it only changes copies the host
+/// does not allow). The title compresses its baked decorations block by
+/// block into a 32x32 R32G32_UINT (BC1) or R32G32B32A32_UINT (BC3, BC7)
+/// scratch texture and copies the whole scratch, with no box, into each
+/// level of the block-compressed result, also the levels smaller than 32x32
+/// blocks. The console cuts such a copy to the destination; on the host it
+/// is invalid, and what the driver makes of it is not defined: those levels
+/// may keep what they held before (zeros, from the first copy into the
+/// texture: `VICTORY_COPY_OVER_TITLE`).
+#[cfg(windows)]
+fn copy_clip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_CLIP").is_none_or(|v| v != "0"))
+}
+
+/// The source box of a texture to texture copy of `source`'s subresource
+/// `src_sub` (`source_box`, `None` for all of it) into `destination`'s
+/// `dst_sub` at `at`, cut to what fits that level: `Some(None)` when it
+/// fits as it is (no box given), `Some(Some(box))` the box to pass (the
+/// given one, or the cut one), `None` when nothing fits. Sizes are
+/// compared in elements (blocks of a block-compressed format, texels of
+/// another), as the host copies between a compressed format and an
+/// uncompressed one of the block's size: one texel to one block.
+fn clip_to_destination(
+    destination: Shape,
+    dst_sub: u32,
+    at: [u32; 3],
+    source: Shape,
+    src_sub: u32,
+    source_box: Option<[u32; 6]>,
+) -> Option<Option<[u32; 6]>> {
+    let (Some((_, to_block)), Some((_, from_block))) =
+        (crate::resource::element(destination.format), crate::resource::element(source.format))
+    else {
+        return Some(source_box);
+    };
+    let to_level = destination.level(dst_sub);
+    let from_level = source.level(src_sub);
+    // (Depth is never in blocks.)
+    let to_blocks = [to_block, to_block, 1];
+    let from_blocks = [from_block, from_block, 1];
+    let whole = [0, 0, 0, from_level[0] as u32, from_level[1] as u32, from_level[2] as u32];
+    let given = source_box.unwrap_or(whole);
+    let mut cut = given;
+    for axis in 0..3 {
+        // Elements of the destination level from the corner on.
+        let room = to_level[axis].div_ceil(to_blocks[axis]).saturating_sub(u64::from(at[axis]) / to_blocks[axis]);
+        if room == 0 {
+            return None;
+        }
+        let (start, end) = (u64::from(given[axis]), u64::from(given[axis + 3]));
+        let elements = end.saturating_sub(start).div_ceil(from_blocks[axis]);
+        if elements > room {
+            // The source's own level edge stays the end where it comes first
+            // (a block-compressed level smaller than a block).
+            cut[axis + 3] = (start + room * from_blocks[axis]).min(from_level[axis]) as u32;
+        }
+    }
+    Some((cut != given).then_some(cut).or(source_box))
+}
+
+/// [`clip_to_destination`] for a copy of [`copy_texture_region`] from a
+/// texture described by `from` into `to`: `Ok(Some(box))` the cut box to
+/// pass instead of the title's, `Ok(None)` the copy as the title gave it,
+/// `Err(())` a copy to leave out (nothing of it fits). The first copies of
+/// each kind are logged with what was asked and what was done; with
+/// `VICTORY_COPY_CLIP=0` they are counted and logged, and passed whole.
+#[cfg(windows)]
+fn clip_copy(
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    dst_sub: u32,
+    at: [u32; 3],
+    from: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_sub: u32,
+    given: Option<[u32; 6]>,
+) -> Result<Option<[u32; 6]>, ()> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
+    let shape = |d: &D3D12_RESOURCE_DESC| Shape {
+        format: d.Format.0 as u32,
+        width: d.Width,
+        height: d.Height,
+        depth_or_array: u32::from(d.DepthOrArraySize),
+        levels: u32::from(d.MipLevels),
+        volume: d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    // SAFETY: a live texture.
+    let to_desc = unsafe { to.GetDesc() };
+    let clipped = clip_to_destination(shape(&to_desc), dst_sub, at, shape(from), src_sub, given);
+    let kind = match clipped {
+        None => 1,
+        Some(Some(b)) if Some(b) != given => 0,
+        _ => return Ok(None),
+    };
+    let on = copy_clip();
+    let n = CLIPPED_COPIES[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            copies = n,
+            destination = format_args!("{}x{} f{} sub {dst_sub}", to_desc.Width, to_desc.Height, to_desc.Format.0),
+            at = ?at,
+            source = format_args!("{}x{} f{} sub {src_sub}", from.Width, from.Height, from.Format.0),
+            given = ?given,
+            cut = ?clipped,
+            "a texture copy larger than its destination level was {}",
+            match (on, kind) {
+                (true, 0) => "cut to it",
+                (true, _) => "left out: nothing of it fits",
+                (false, _) => "passed whole (VICTORY_COPY_CLIP=0)",
+            }
+        );
+    }
+    match clipped {
+        _ if !on => Ok(None),
+        None => Err(()),
+        Some(b) => Ok(b),
+    }
+}
+
+/// Texture to texture copies cut to their destination level
+/// ([`clip_to_destination`]) and those left out because nothing of them
+/// fit, since the start.
+#[cfg(windows)]
+static CLIPPED_COPIES: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// The running count of [`CLIPPED_COPIES`] (and [`SELF_COPIES`] beside it),
+/// for the lines made every second: a run says how many copies the clip
+/// changed even after the first lines of [`copy_texture_region`] stop.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn clip_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [cut, left_out] = CLIPPED_COPIES.each_ref().map(|n| n.load(Relaxed));
+    tracing::info!(
+        "texture copies larger than their destination level, since the start (VICTORY_COPY_CLIP={}; with 0 they are \
+         counted and passed whole): {cut} cut to it, {left_out} left out (nothing of them fits); {} copies left out for \
+         having one host texture on both sides",
+        u8::from(copy_clip()),
+        SELF_COPIES.load(Relaxed),
+    );
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
@@ -1184,6 +1348,8 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // The source texture's host description, for `clip_to_destination`.
+        let mut source_desc = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1234,6 +1400,10 @@ extern "system" fn copy_texture_region(
             }
             if !same {
                 ensure_state(list, src.resource, COPY_SOURCE);
+            }
+            if dst.kind != FOOTPRINT {
+                // SAFETY: a live resource.
+                source_desc = Some(unsafe { texture.GetDesc() });
             }
             from.resource = texture.as_raw().cast_const().cast();
         }
@@ -1318,14 +1488,30 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        let mut host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        // A region larger than the destination level, cut to it
+        // (`copy_clip`); the cut box lives until the copy is recorded.
+        let cut_box;
+        if let Some(from_desc) = source_desc {
+            // SAFETY: the box is the title's or null.
+            let given = (!source_box.is_null()).then(|| unsafe { source_box.read_unaligned() });
+            let at = [x, y, z];
+            match clip_copy(to, dst.footprint.offset as u32, at, &from_desc, src.footprint.offset as u32, given) {
+                Err(()) => return,
+                Ok(Some(b)) => {
+                    cut_box = b;
+                    host_box = Some(std::ptr::from_ref(&cut_box).cast::<D3D12_BOX>());
+                }
+                Ok(None) => {}
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
                 // SAFETY: a live texture; the box is the title's or null.
                 let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
                 format!(
-                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
+                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?} subresources {} from {}",
                     dst.resource,
                     d.Width,
                     d.Height,
@@ -1333,7 +1519,11 @@ extern "system" fn copy_texture_region(
                     dst.kind,
                     src.resource,
                     src.kind,
-                    (src.kind == FOOTPRINT).then_some(src.footprint)
+                    (src.kind == FOOTPRINT).then_some(src.footprint),
+                    // (Last, for readers of the older lines: the levels the
+                    // "sub/kind" above never showed.)
+                    dst.footprint.offset as u32,
+                    src.footprint.offset as u32
                 )
             };
             match read {
@@ -2656,6 +2846,65 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A 2D texture's [`Shape`].
+    fn flat(format: u32, side: u32, levels: u32) -> Shape {
+        Shape { format, width: u64::from(side), height: side, depth_or_array: 1, levels, volume: false }
+    }
+
+    #[test]
+    fn a_compression_scratch_is_cut_to_the_level_it_is_copied_into() {
+        // The decoration bake's BC1 result (128x128, 8 levels) and its
+        // 32x32 R32G32_UINT scratch, copied whole into every level.
+        let bc1 = flat(71, 128, 8);
+        let scratch = flat(17, 32, 1);
+        // Level 0: 32x32 blocks, it fits.
+        assert_eq!(clip_to_destination(bc1, 0, [0; 3], scratch, 0, None), Some(None));
+        // Level 1 (64x64 texels, 16x16 blocks) and level 5 (4x4 texels, a
+        // block): only that many scratch texels.
+        assert_eq!(clip_to_destination(bc1, 1, [0; 3], scratch, 0, None), Some(Some([0, 0, 0, 16, 16, 1])));
+        assert_eq!(clip_to_destination(bc1, 5, [0; 3], scratch, 0, None), Some(Some([0, 0, 0, 1, 1, 1])));
+        // Levels smaller than a block take one: a 1x1 scratch fits as it is.
+        let one = flat(17, 1, 1);
+        assert_eq!(clip_to_destination(bc1, 7, [0; 3], one, 0, None), Some(None));
+        // A box of its own is cut the same way; one that fits is kept.
+        let given = Some([0, 0, 0, 66, 66, 1]);
+        assert_eq!(clip_to_destination(flat(71, 4224, 1), 0, [0, 528, 0], flat(17, 66, 1), 0, given), Some(given));
+        assert_eq!(clip_to_destination(bc1, 2, [16, 0, 0], scratch, 0, given), Some(Some([0, 0, 0, 4, 8, 1])));
+        // Nothing fits past the level's edge.
+        assert_eq!(clip_to_destination(bc1, 2, [32, 0, 0], scratch, 0, None), None);
+        // Block-compressed to block-compressed: the source's own edge.
+        let small = flat(71, 8, 2);
+        assert_eq!(clip_to_destination(flat(71, 4, 1), 0, [0; 3], small, 1, None), Some(None));
+        assert_eq!(clip_to_destination(flat(71, 4, 1), 0, [0; 3], small, 0, None), Some(Some([0, 0, 0, 4, 4, 1])));
+    }
+
+    /// The results our runs show the first copies into: 256x256 BC1 and
+    /// BC3 (sRGB) textures of 9 levels (`graybase.log`, the zero-fill's line). A
+    /// whole 32x32 scratch fits levels 0 and 1 (64 and 32 blocks a side)
+    /// and is cut at every smaller level, down to one block; a format the
+    /// sizes are not known of passes as it is; levels of another array
+    /// slice are counted from that slice's first.
+    #[test]
+    fn the_bake_results_of_our_runs_are_cut_from_level_two_on() {
+        let scratch = flat(17, 32, 1);
+        for format in [71, 78] {
+            let result = flat(format, 256, 9);
+            let source = flat(if format == 71 { 17 } else { 1 }, 32, 1);
+            assert_eq!(clip_to_destination(result, 0, [0; 3], source, 0, None), Some(None));
+            assert_eq!(clip_to_destination(result, 1, [0; 3], source, 0, None), Some(None));
+            for (level, side) in [(2, 16), (3, 8), (4, 4), (5, 2), (6, 1), (7, 1), (8, 1)] {
+                assert_eq!(
+                    clip_to_destination(result, level, [0; 3], source, 0, None),
+                    Some(Some([0, 0, 0, side, side, 1])),
+                    "format {format} level {level}"
+                );
+            }
+        }
+        assert_eq!(clip_to_destination(flat(0, 4, 1), 0, [0; 3], scratch, 0, None), Some(None));
+        let slices = Shape { depth_or_array: 6, ..flat(71, 128, 8) };
+        assert_eq!(clip_to_destination(slices, 9, [0; 3], scratch, 0, None), Some(Some([0, 0, 0, 16, 16, 1])));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

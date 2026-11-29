@@ -1858,6 +1858,27 @@ fn quarter() -> usize {
     *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
 }
 
+/// Whether [`Shadow::take_all`] cuts long refreshes finer for the kept
+/// threads (`VICTORY_FINE_TAKE=1`, off unless set; from another line's port
+/// of victory-rdna c43982e): from 256 KiB in parts of 128 KiB, where it is
+/// from 1 MiB in parts of 256 KiB. More parts balance a refresh the
+/// submitting thread would otherwise stand for, at the cost of more of them
+/// to hand out. The same bytes are taken either way.
+fn fine_take() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FINE_TAKE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FINE_TAKE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The size from which [`Shadow::take_all`] spreads a refresh over threads,
+/// and the size of its parts ([`fine_take`]).
+fn take_parts(fine: bool) -> (usize, usize) {
+    if fine { (256 << 10, 128 << 10) } else { (1 << 20, 256 << 10) }
+}
+
 /// `VICTORY_WIDE_THREADS=<n>` (1 to 15), if given.
 fn wide_threads_asked() -> Option<usize> {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -1958,6 +1979,8 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    #[cfg(feature = "diagnostics")]
+    let (began, all, mut taken) = (std::time::Instant::now(), jobs.len(), 0usize);
     // Helpers woken: one for each job beyond the one this thread takes
     // first, at most all of them. All were woken for every call (4 for 2
     // jobs), and those that found nothing went back to sleep; a helper busy
@@ -1990,16 +2013,26 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                job();
+                #[cfg(feature = "diagnostics")]
+                {
+                    taken += 1;
+                }
             }
             None => break,
         }
     }
+    // What this thread stands for from here on is the helpers' last pieces.
+    #[cfg(feature = "diagnostics")]
+    let standing = std::time::Instant::now();
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
+    drop(n);
+    #[cfg(feature = "diagnostics")]
+    crate::host::prepsplit::wide_done(standing - began, standing.elapsed(), taken, all);
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -2658,7 +2691,12 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
 /// PC's 4070 SUPER has a 16 GiB one) instead of two sides
-/// (`VICTORY_WC_BAR=1`; off by default: an experiment).
+/// (`VICTORY_WC_BAR=1`; off by default: an experiment). With `1` only copies
+/// at or above [`wc_no_back`]'s cutoff get it (and none while that is off):
+/// below the cutoff small shader results the title or other copies read come
+/// from title memory, and in the card's mapping they were never written
+/// back (another line's Series S run lost about a third of a scene's draws
+/// that way). `VICTORY_WC_BAR=2`: every write-combined copy, as it was.
 ///
 /// Refreshes write title memory into the mapping through the bus (as they
 /// write a CPU's side now); shaders read and write the card's memory; there
@@ -2674,9 +2712,20 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
-fn wc_bar() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+fn wc_bar(len: u64) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
+    wc_bar_allowed(mode.as_deref().map(str::trim), wc_no_back().then(wc_no_back_min), len)
+}
+
+/// [`wc_bar`] of a copy of `len` bytes from the switch's text and the cutoff
+/// of [`wc_no_back`] (`None`: it is off).
+fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
+    match mode {
+        Some("1") => cutoff.is_some_and(|min| len >= min),
+        Some("2") => true,
+        _ => false,
+    }
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3481,7 +3530,16 @@ mod landing_tests {
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{PAGE, by_parts};
+    use super::{PAGE, by_parts, take_parts};
+
+    /// `VICTORY_FINE_TAKE=1` spreads refreshes from a quarter of the size in
+    /// parts of half the size; parts stay whole pages.
+    #[test]
+    fn fine_takes_cut_long_refreshes_finer() {
+        assert_eq!(take_parts(false), (1 << 20, 256 << 10));
+        assert_eq!(take_parts(true), (256 << 10, 128 << 10));
+        assert_eq!(take_parts(true).1 % PAGE, 0);
+    }
 
     #[test]
     fn runs_are_cut_to_the_parts_written() {
@@ -4900,21 +4958,20 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        let (long, part) = take_parts(fine_take());
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                let next = ((at / PAGE) * PAGE + part).min(to);
                 parts.push((at, next, known));
                 at = next;
             }
@@ -6020,6 +6077,7 @@ fn leads_lines() {
         }
     }
     crate::descriptor::host::null_views_line();
+    crate::descriptor::host::kept_line();
     crate::list::sample_mask_line();
 }
 
@@ -6106,7 +6164,7 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
-        if wc_bar()
+        if wc_bar(len)
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
@@ -6676,7 +6734,22 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
+
+    /// `VICTORY_WC_BAR=1` keeps to the write-back cutoff; `2` takes every
+    /// size; anything else is off.
+    #[test]
+    fn bar_obeys_write_back_policy_unless_legacy_mode_is_selected() {
+        let min = 1 << 20;
+        assert!(!wc_bar_allowed(None, Some(min), min));
+        assert!(!wc_bar_allowed(Some("0"), Some(min), min));
+        assert!(!wc_bar_allowed(Some("1"), None, min));
+        assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1));
+        assert!(wc_bar_allowed(Some("1"), Some(min), min));
+        assert!(wc_bar_allowed(Some("1"), Some(0), 4));
+        assert!(wc_bar_allowed(Some("2"), None, 4));
+        assert!(wc_bar_allowed(Some("2"), Some(min), 4));
+    }
 
     /// A copy counts as write-combined only inside one such region, and not
     /// after the region is let go (part of it or the whole allocation).

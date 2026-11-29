@@ -2217,6 +2217,88 @@ mod tests {
         );
     }
 
+    /// A table whose shader moves halves through it (`HostShader::half_views`)
+    /// and holds a 16-bit float buffer view at such a place is made afresh
+    /// for the draw, reaching that view past the range start its entry gives
+    /// (one entry for a range from dword 0, the view at dword 8), and the
+    /// view made there is the unsigned twin (R16G16B16A16_UINT, 12, for the
+    /// title's R16G16B16A16_FLOAT, 10). The title's own slot keeps its
+    /// format. A shader that moves no halves, or an unsigned view at the
+    /// place, leaves the table as the title's.
+    #[cfg(windows)]
+    #[test]
+    fn a_float_view_at_a_half_place_is_bound_as_its_unsigned_twin() {
+        use victory_shader::emit::Written;
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let Some(device) = crate::host::host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let list = device.new_list().expect("a host list");
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 2,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let none = Placement {
+            address: 0,
+            size: 0,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, none, &mut h), S_OK);
+        let title = heap(h);
+        let (first, second) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        // An R16G16B16A16_FLOAT buffer view of memory in the second slot.
+        let memory = [0u64; 64];
+        let address = memory.as_ptr() as u64;
+        let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut words = [0u32; 16];
+        words[..10].copy_from_slice(&[10, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        words[10] = address as u32;
+        words[11] = (address >> 32) as u32;
+        create_placed_srv(std::ptr::null(), &resource, &words, second);
+        let float = view(second).expect("the title's view");
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, first);
+        let range = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let plain = crate::draw::TablePlan::new(&[range], &[], &Written::default());
+        assert!(state.tables(&list, &plain, true).is_empty(), "no halves: the title's table");
+        let halves = crate::draw::TablePlan::new(&[range], &[], &Written::default()).with_halves(&[(1, 8)]);
+        let made = state.tables(&list, &halves, true);
+        let [(1, offset)] = made[..] else {
+            panic!("one fresh table for root parameter 1, not {:?}", &made[..]);
+        };
+        assert_ne!(offset, u32::MAX, "the table found no dynamic slots");
+        // What it made at the view's slot: the unsigned twin.
+        match halves.half_shown(1, 1, &float) {
+            Some(View::Placed(false, r, d)) => {
+                assert_eq!(r, resource);
+                assert_eq!(d[0], 12, "R16G16B16A16_UINT");
+                assert_eq!(d[1..], words[1..]);
+            }
+            other => panic!("not the twin: {other:?}"),
+        }
+        assert_eq!(view(second).as_ref(), Some(&float), "the title's slot keeps its view");
+        assert_eq!(halves.half_shown(1, 0, &float), None, "not a half place");
+        // An unsigned view at the place needs nothing.
+        words[0] = 12;
+        create_placed_srv(std::ptr::null(), &resource, &words, second);
+        assert!(state.tables(&list, &halves, true).is_empty(), "an unsigned view: the title's table");
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();

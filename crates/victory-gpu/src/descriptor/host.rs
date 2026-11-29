@@ -662,6 +662,11 @@ pub(crate) fn flip_now() {
 /// and those the title had written again by then.
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Slots left showing another texture after their swap was lost
+/// (`VICTORY_KEPT_SWEEP`).
+mod kept;
+pub(crate) use kept::kept_line;
+
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
     // SAFETY: the handle is a descriptor slot in title memory.
@@ -1855,6 +1860,74 @@ pub(crate) fn uint16_components(view: &View) -> Option<u8> {
     }
 }
 
+/// The unsigned integer format with the layout of a 16-bit float or
+/// signed integer format (one, two or four channels), if `format` is one.
+pub(crate) fn half_format(format: u32) -> Option<u32> {
+    match format {
+        // R16G16B16A16_FLOAT and _SINT: R16G16B16A16_UINT.
+        10 | 14 => Some(12),
+        // R16G16_FLOAT and _SINT: R16G16_UINT.
+        34 | 38 => Some(36),
+        // R16_FLOAT and _SINT: R16_UINT.
+        54 | 59 => Some(57),
+        _ => None,
+    }
+}
+
+/// `view` as a shader is shown it where it moves a buffer's 16-bit
+/// channels as unsigned integers
+/// (`victory_shader::emit::HostShader::half_views`): a buffer view in a
+/// 16-bit float or signed format, in the unsigned format of the same
+/// layout, through which every 16-bit pattern is read and stored as it is.
+/// `None` for every other view: the title's own serves (an unsigned one
+/// already carries the bits; a texture can only be viewed in the formats it
+/// was made for).
+pub(crate) fn half_view(view: &View) -> Option<View> {
+    // Buffer views: dimension 1 in the title's description of either kind.
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(resource, Some(desc)) if desc[1] == BUFFER => {
+            let mut desc = *desc;
+            desc[0] = half_format(desc[0])?;
+            Some(View::Shader(*resource, Some(desc)))
+        }
+        View::Unordered(resource, counter, Some(desc)) if desc[1] == BUFFER => {
+            let mut desc = *desc;
+            desc[0] = half_format(desc[0])?;
+            Some(View::Unordered(*resource, *counter, Some(desc)))
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => {
+            let mut desc = *desc;
+            desc[0] = half_format(desc[0])?;
+            Some(View::Placed(*unordered, *resource, desc))
+        }
+        _ => None,
+    }
+}
+
+/// The format of `view`, a buffer view through which a shader moves 16-bit
+/// channels as unsigned integers
+/// (`victory_shader::emit::HostShader::half_views`), if those integers are
+/// not what the console gives: a format of wider channels, a normalised one
+/// or a signed 8-bit one, whose values the console converts to and from
+/// halves. `None` for the formats the integers serve exactly (16 bits a
+/// channel of any kind, through [`half_view`] where needed, and unsigned
+/// channels of fewer bits; the title's are 16-bit unsigned) and for any
+/// other view.
+pub(crate) fn half_inexact(view: &View) -> Option<u32> {
+    // Buffer views: dimension 1 in the title's description of either kind.
+    const BUFFER: u32 = 1;
+    // R16G16B16A16, R16G16 and R16 (float, unsigned, signed), then
+    // R10G10B10A2, R8G8B8A8, R8G8 and R8 unsigned.
+    const EXACT: [u32; 13] = [10, 12, 14, 34, 36, 38, 54, 57, 59, 25, 30, 50, 62];
+    let format = match view {
+        View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] == BUFFER => desc[0],
+        View::Placed(_, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => desc[0],
+        _ => return None,
+    };
+    (!EXACT.contains(&format)).then_some(format)
+}
+
 /// Whether a buffer view that begins `offset` bytes into its host copy begins
 /// where no host view can: raw views begin on 16 bytes, others on a multiple
 /// of their elements (`stride` of a structured one, which is made raw where it
@@ -2925,10 +2998,13 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-            });
+            let other = old.as_ref().map(|old| kin(old, &view));
+            let kept = other.is_some_and(|kin| kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown()));
+            if shown != 0 && kept && matches!(other, Some(Kin::Moved | Kin::Other)) {
+                // It goes on showing another texture: until a flip, which
+                // may never come (`kept`).
+                self.hold(index, handle, key);
+            }
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -3051,6 +3127,7 @@ impl HostHeap {
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        self.sweep_kept();
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3088,6 +3165,7 @@ impl HostHeap {
             let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
+                kept::flip_lost(f.heap, f.index, f.key, "its record was written again or went");
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
@@ -3098,10 +3176,15 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    kept::flip_lost(f.heap, f.index, f.key, "its memory was unmapped by the swap");
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let made = make(&view, self.at(f.index));
+            if made.is_none() {
+                kept::flip_unmade(f.heap, f.index, f.key);
+            }
+            if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -4127,6 +4210,13 @@ impl HostHeap {
                     let kept = crate::resource::room_lately() && kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
+                        // Until the texture pass makes the new one, which
+                        // may not be soon (`kept`). (Not one of another
+                        // size: the same texture streamed, whose smaller one
+                        // may stand for it while the card is full.)
+                        if matches!(kin, Kin::Moved | Kin::Other) {
+                            self.hold(index, handle, key);
+                        }
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -4156,10 +4246,12 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-                });
+                let other = old.as_ref().map(|old| kin(old, &view));
+                let kept = other.is_some_and(|kin| kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown()));
+                if shown != 0 && kept && matches!(other, Some(Kin::Moved | Kin::Other)) {
+                    // Another texture until the flip below (`kept`).
+                    self.hold(index, handle, key);
+                }
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -6132,6 +6224,48 @@ mod tests {
         assert!(!waits_for_upload(Some((true, true))));
         assert!(!waits_for_upload(Some((false, false))));
         assert!(!waits_for_upload(None));
+    }
+
+    /// A 16-bit float or signed buffer view at a place a shader moves halves
+    /// through is shown as the unsigned format of the same layout, of every
+    /// kind of view; an unsigned one, a texture and other formats are not;
+    /// a wider or normalised format is named as one whose values the console
+    /// converts.
+    #[test]
+    fn half_views_are_the_unsigned_twins_of_16_bit_buffer_views() {
+        for (float, twin) in [(10, 12), (14, 12), (34, 36), (38, 36), (54, 57), (59, 57)] {
+            assert_eq!(half_format(float), Some(twin));
+        }
+        for format in [12, 36, 57, 2, 28, 0] {
+            assert_eq!(half_format(format), None, "format {format}");
+        }
+        let desc = |format: u32, dimension: u32| -> [u32; 10] { [format, dimension, 5768, 0, 0, 0, 64, 0, 0, 0] };
+        let shown = |view: View| match half_view(&view)? {
+            View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) => Some(d[0]),
+            View::Placed(_, _, d) => Some(d[0]),
+            _ => None,
+        };
+        assert_eq!(shown(View::Shader(7, Some(desc(10, 1)))), Some(12));
+        assert_eq!(shown(View::Unordered(7, 0, Some(desc(54, 1)))), Some(57));
+        assert_eq!(shown(View::Shader(7, Some(desc(12, 1)))), None, "unsigned already");
+        assert_eq!(shown(View::Shader(7, Some(desc(10, 4)))), None, "a texture");
+        assert_eq!(shown(View::Shader(7, None)), None, "the resource's own");
+        let buffer = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut placed = [0u32; 16];
+        placed[..10].copy_from_slice(&desc(34, 1));
+        assert_eq!(shown(View::Placed(true, buffer, placed)), Some(36));
+        let texture = [4, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        assert_eq!(shown(View::Placed(false, texture, placed)), None, "placed texture memory");
+        // The twin keeps the rest of the view.
+        let Some(View::Shader(7, Some(d))) = half_view(&View::Shader(7, Some(desc(14, 1)))) else {
+            panic!("a twin");
+        };
+        assert_eq!(d[1..], desc(14, 1)[1..]);
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(10, 1)))), None);
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(57, 1)))), None);
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(11, 1)))), Some(11), "R16G16B16A16_UNORM");
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(2, 1)))), Some(2), "R32G32B32A32_FLOAT");
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(11, 4)))), None, "a texture");
     }
 
     /// A held slot is made as soon as its texture is filled, and at the end

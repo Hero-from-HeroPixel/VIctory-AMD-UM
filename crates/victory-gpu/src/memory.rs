@@ -697,7 +697,22 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        // Taken as of now: without the number the next [`Memory::bring`]
+        // took the page as never taken and sent all of title memory's bytes
+        // up again, over what the builder had made of them on the card (a
+        // structure unpacked there went back to its packed bytes, built nodes
+        // sharing the page to the title's bytes). The asking comes before the
+        // copy, so a write landing between the two is seen again next time.
+        let now = place_taken()
+            .then(|| crate::watch::writes((page * PAGE) as usize, ((page + 1) * PAGE) as usize, true))
+            .flatten()
+            .map(|(now, _)| now);
         self.take(page, 0, PAGE as usize, true);
+        if let Some(now) = now
+            && let Some(held) = self.pages.get_mut(&page)
+        {
+            held.taken = now.max(1);
+        }
         true
     }
 
@@ -939,6 +954,23 @@ const SIZES: usize = usize::MAX - (9 << 33);
 fn sizes_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether a page placed in an arena at submission ([`Memory::place`]) keeps
+/// the write-watch number it was taken at (`VICTORY_PLACE_TAKEN=0`: it does
+/// not, and the next look at it takes and sends the whole page again).
+fn place_taken() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PLACE_TAKEN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| place_taken_asked(std::env::var("VICTORY_PLACE_TAKEN").ok().as_deref()))
+}
+
+/// [`place_taken`] from the switch's text: on unless `0`.
+fn place_taken_asked(text: Option<&str>) -> bool {
+    text.is_none_or(|v| v.trim() != "0")
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
@@ -1484,6 +1516,14 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_placed_page_keeps_its_number_unless_switched_off() {
+        assert!(place_taken_asked(None));
+        assert!(place_taken_asked(Some("1")));
+        assert!(!place_taken_asked(Some("0")));
+        assert!(!place_taken_asked(Some(" 0 ")));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

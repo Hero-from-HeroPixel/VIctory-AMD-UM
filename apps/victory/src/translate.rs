@@ -71,6 +71,10 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Emitted programs that move halves through table places
+    /// (`HostShader::half_views`), and the places they name.
+    half_programs: usize,
+    half_places: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -132,6 +136,8 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.half_programs += other.half_programs;
+        self.half_places += other.half_places;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -375,6 +381,10 @@ pub fn run(
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
+    );
+    println!(
+        "             {} programs move halves through table places ({} places; VICTORY_HALF_VIEWS=0: none)",
+        t.half_programs, t.half_places
     );
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
@@ -639,7 +649,20 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
+                    let first = emit::emit_with_retries(container, &p, &program, &s, &i, &r);
+                    let emitted = match first {
+                        // (killed lanes leaving at the kill, as `emit::translate` tries next)
+                        Err(ShaderError::Unsupported { what, .. })
+                            if what == "a constant lane mask" =>
+                        {
+                            structure::without_live_quads(|| structure::structure(&program))
+                                .and_then(|s| {
+                                    emit::emit_with_retries(container, &p, &program, &s, &i, &r)
+                                })
+                        }
+                        other => other,
+                    };
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
@@ -718,6 +741,10 @@ fn check(
 ) {
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone()));
+    }
+    if !shader.half_views.is_empty() {
+        t.half_programs += 1;
+        t.half_places += shader.half_views.len();
     }
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.

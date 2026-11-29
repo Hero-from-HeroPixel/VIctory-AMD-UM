@@ -513,6 +513,22 @@ pub struct HostShader {
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// The title's views the translated code can write through ([`Written`]).
     pub written: Written,
+    /// Table descriptors (root parameter, dword offset in the table) whose
+    /// buffer the shader reads or writes sixteen bits a channel
+    /// (`buffer_load_format_d16_*`, `buffer_store_format_d16_*`, or a format
+    /// load read only as halves), in order. On the console each channel's 16
+    /// bits move as they are through a 16-bit float view and through a 16-bit
+    /// integer one alike (the title keeps half floats, and indices beside
+    /// them, in `R16G16B16A16_UINT` and `R16_UINT` buffers). The DXIL moves
+    /// them as unsigned integers, which an unsigned 16-bit view carries
+    /// unchanged; the host shows the shader a 16-bit float or signed buffer
+    /// view at these places as the unsigned format of the same layout.
+    /// shortcut: a view in a normalised 16-bit format, whose values the
+    /// console would convert to halves, is read as its integers; a
+    /// descriptor picked at run time keeps the float path (its slot, and so
+    /// its format, is known only then). Empty with `VICTORY_HALF_VIEWS=0`
+    /// ([`half_views`]).
+    pub half_views: Vec<(u8, u32)>,
 }
 
 /// Which of the title's views a translated program can write through: those
@@ -606,6 +622,11 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+///
+/// A pixel program whose killed lanes, going on with their live quad
+/// ([`structure`]), reach a lane test of a constant mask the lowering cannot
+/// make is translated once more with them leaving at the kill, as before
+/// (`structure::without_live_quads`): 13 of the title's programs.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::no_discard_in(container, || translate_all(container))
 }
@@ -776,7 +797,51 @@ pub(crate) fn table_uint16_components(resource: &crate::native::UsedResource) ->
         .map(|b| u32::from(b.components))
 }
 
+/// Whether 16-bit typed accesses through a descriptor at a fixed place in a
+/// table move their bits as unsigned integers and name the place for the
+/// host ([`HostShader::half_views`]); on unless `VICTORY_HALF_VIEWS=0`
+/// (they go by way of 32-bit floats as before translator version 7, and
+/// `translate_table_uint16` is the one program's integer form). In the
+/// shader cache's key while it is 0.
+pub fn half_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HALF_VIEWS").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    /// Cleared by [`without_half_views`].
+    static HALF_VIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether this translation moves halves through table places as integers:
+/// [`half_views`], unless inside [`without_half_views`].
+pub(crate) fn half_views_here() -> bool {
+    HALF_VIEWS.get() && half_views()
+}
+
+/// `f` translated as with `VICTORY_HALF_VIEWS=0` (put back afterwards, even
+/// if `f` panics): what the tests set beside the default in one process.
+pub fn without_half_views<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HALF_VIEWS.set(self.0);
+        }
+    }
+    let _restore = Restore(HALF_VIEWS.replace(false));
+    f()
+}
+
 fn translate_all(container: &[u8]) -> Result<HostShader, ShaderError> {
+    match translate_retried(container) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
+            structure::without_live_quads(|| translate_retried(container))
+        }
+        other => other,
+    }
+}
+
+fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1229,6 +1294,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         written: l.written,
+        half_views: l.half_views,
     };
     Ok((shader, wave_size))
 }
@@ -2217,6 +2283,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             written: Default::default(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2230,6 +2297,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 written: Default::default(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2840,6 +2908,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             written: Default::default(),
+            half_views: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2976,6 +3045,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 written: Default::default(),
+                half_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -3132,6 +3202,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             written: Default::default(),
+            half_views: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // (quotient, denominator, numerator, the result the console gives).
@@ -3295,6 +3366,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 written: Default::default(),
+                half_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3712,6 +3784,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             written: Default::default(),
+            half_views: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

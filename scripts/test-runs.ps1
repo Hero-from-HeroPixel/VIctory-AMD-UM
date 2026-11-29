@@ -5,7 +5,8 @@
 #   scripts\test-runs.ps1 -Exe <path> -Run next                                the runs that follow the first round
 #   scripts\test-runs.ps1 -Exe <path> -Run corpus                              the runs that came of reading the Whiplash corpus
 #   scripts\test-runs.ps1 -Exe <path> -Run fixes                               the runs for the fixes of the night of 2026-11-28
-#   scripts\test-runs.ps1 -List                                              what the runs are
+#   scripts\test-runs.ps1 -Exe <path> -Run mj                                  the runs for what was ported on 2026-11-29
+#   scripts\test-runs.ps1 -List                                           what the runs are
 # Before each run it says what to do and waits for Enter (s skips the run, q ends). Close the game
 # by its window when the run's time is up; the script then asks what you saw (one line, kept
 # beside the log) and goes on to the next run.
@@ -232,6 +233,64 @@ $runs = @(
        About = 'Each list''s small indirect budget is a slot of a shared buffer, not a 64 KiB buffer of its own: up to about 95 MB less commit.'
        Do = 'The usual walk and a drive past traffic.'
        Look = 'Objects missing or flickering (props, plants, crowds: they are drawn by indirect draws).' }
+    # The runs for what was ported from another line on 2026-11-29 (-Run mj). Two fixes aimed at
+    # skin and tattoos are ON with nothing set (16-bit values through tables as whole numbers; a
+    # texture copy cut to the level it goes into); the rest counts or is off unless set.
+    @{ Name = 'mjwarm'; Minutes = 0; Extra = $true; Mj = $true
+       More = @{ VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0' }
+       About = 'The first start of this build (translator version 7): every shader is translated again and every pipeline made anew.'
+       Do = 'Load your save and stand still until the picture is whole and steady (the frame line''s "being made" is 0); it can take many minutes. Then close the game. Nothing of this run counts.'
+       Look = 'Does it start, load and show a whole picture.' }
+    @{ Name = 'mjbase'; Minutes = 8; Extra = $true; Mj = $true
+       More = @{}
+       About = 'Nothing set: the two fixes for skin and tattoos are on, and the new lines count (copies cut to their level, slots whose swap was lost, bakes that sampled what was not on the card, which of the resolve''s two views is depth, the refreshes'' own work and standing).'
+       Do = 'Go to people: several faces close up, bare arms and tattoos, a crowd. Then a minute standing in a busy place. Remember the route: "halves0", "clip0" and "keptsweep" take it again.'
+       Look = 'Skin, tattoos and faces: wrong on anyone? Note the time on the clock when you see one. Anything else that was right before and is wrong now.' }
+    @{ Name = 'halves0'; Minutes = 6; Extra = $true; Mj = $true
+       More = @{ VICTORY_HALF_VIEWS = '0' }
+       About = 'The comparison for "mjbase": 16-bit values through tables as before (the one face program''s own fix stays). Its first start translates the shaders again (a cache of its own): wait for "being made" 0 before judging.'
+       Do = 'The same people and places as "mjbase".'
+       Look = 'Skin, tattoos and faces against "mjbase": worse here, the same, or better?' }
+    @{ Name = 'clip0'; Minutes = 6; Extra = $true; Mj = $true
+       More = @{ VICTORY_COPY_CLIP = '0' }
+       About = 'The comparison for "mjbase": texture copies larger than the level they go into are passed whole as before (they are still counted).'
+       Do = 'The same people and places as "mjbase".'
+       Look = 'Skin and tattoos against "mjbase": worse here, the same, or better?' }
+    @{ Name = 'keptsweep'; Minutes = 6; Extra = $true; Mj = $true
+       More = @{ VICTORY_KEPT_SWEEP = '120' }
+       About = 'A texture slot left showing another texture after its swap was lost is made again from its own after 120 frames (with nothing set such slots are only counted). Worth it only if "mjbase" counted lost swaps.'
+       Do = 'The same people and places as "mjbase", and a drive (streaming).'
+       Look = 'Wrong textures on skin, arms or objects that stay wrong: fewer than in "mjbase"? Any texture flashing to another one.' }
+    @{ Name = 'beside'; Minutes = 8; Extra = $true; Mj = $true
+       More = @{ VICTORY_AB = '20,VICTORY_STORE_BESIDE,VICTORY_COPY_BESIDE' }
+       About = 'The title''s writes into guarded memory are done through our own view without opening the block (no protection change, no wait for the guards'' lock), on and off in turns of 20 s (four combinations). The switches were in the tree and never run.'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place (traffic and people in view) with the camera still for the whole run: the turns are compared.'
+       Look = 'Anything flashing, stale, frozen or black as the turns change every 20 s; a crash.' }
+    @{ Name = 'noreset'; Minutes = 5; Extra = $true; Mj = $true
+       More = @{ VICTORY_AB = '20,VICTORY_ASK_NORESET' }
+       About = 'An asking of the write watch resets only the pages it found written, on and off in turns of 20 s (the askings are about 5 ms of the submitting thread''s frame).'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place with the camera still for the whole run.'
+       Look = 'Anything stale or frozen (an object that stops moving, a texture that does not update) every 20 s.' }
+    @{ Name = 'ports67'; Minutes = 8; Extra = $true; Mj = $true
+       More = @{ VICTORY_AB = '20,VICTORY_PORT_GUARD,VICTORY_PORT_JOURNAL' }
+       About = 'Renderer ports 6 and 7 together, on and off in turns of 20 s (four combinations): each was measured alone with no gain, never both in the world. They bear on the refreshes ahead of writes (12 ms) and the wait for the heaps'' records (3.7 ms).'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place with the camera still for the whole run.'
+       Look = 'Anything flashing, stale or black as the turns change every 20 s; a crash.' }
+    @{ Name = 'truedepth'; Minutes = 5; Extra = $true; Mj = $true
+       More = @{ VICTORY_AB = '20,VICTORY_AMBIENT_TRUE_DEPTH' }
+       About = 'The stand-in for bounced light reads the scene''s depth from the resolve''s other view, on and off in turns of 20 s. CHANGES THE PICTURE (no ray tracing): only worth it if "mjbase" says the view read today is a stencil plane.'
+       Do = 'Stand indoors in a lit room with corners, furniture and a person in view, camera still; then the same outdoors in shade.'
+       Look = 'Every 20 s: do creases and corners get shading, do walls and skin look less banded, or does the light go wrong or switch off?' }
+    @{ Name = 'rtstamps'; Minutes = 8; Extra = $true; Mj = $true; RayTracing = $true
+       More = @{ VICTORY_RT_STAMPS = '1'; VICTORY_BVH_TRACE = '1' }
+       About = 'With -RayTracing: the card''s time by pass (builder, walks, the rest, the twelve longest pipelines), now that the size answer is on; and whether placed pages keep their number (on with nothing set).'
+       Do = 'A minute standing where you load, then the usual walk; stay the whole 8 minutes (does one pass grow over the run?).'
+       Look = 'White specks, dark patches, the lighting indoors. Does it get slower over the run?' }
+    @{ Name = 'rtband'; Minutes = 5; Extra = $true; Mj = $true; RayTracing = $true
+       More = @{ VICTORY_AMBIENT_RT = '0.7,8' }
+       About = 'With -RayTracing: the ceiling on the title''s traced light is lifted (0.7,8 for 0.7,1.5); the floor that covers black holes stays.'
+       Do = 'A cutscene or an interior you know to be darker with ray tracing than without, and the same walk as "rtstamps".'
+       Look = 'Cutscenes and rooms: as bright as without ray tracing now? Anything blown out or with white specks.' }
 )
 
 if ($List) {
@@ -257,6 +316,7 @@ $wanted = if ($Run -contains 'all') { $runs | Where-Object { -not $_.Extra } | F
     elseif ($Run -contains 'corpus') { $runs | Where-Object { $_.Corpus } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'fixes') { $runs | Where-Object { $_.Fixes } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'gray') { $runs | Where-Object { $_.Gray } | ForEach-Object { $_.Name } }
+    elseif ($Run -contains 'mj') { $runs | Where-Object { $_.Mj } | ForEach-Object { $_.Name } }
     else { $Run }
 $unknown = $wanted | Where-Object { $_ -notin $names }
 if ($unknown) { Write-Host "No run named $($unknown -join ', '). The runs: $($names -join ', ')."; exit 1 }

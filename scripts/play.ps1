@@ -69,6 +69,25 @@ if ($Safe) {
     # against lost devices: if the card is lost, take this out with VICTORY_POOL_SMALL.
     # To go back: -More @{VICTORY_BURY_LAG='64'}
     $settings.VICTORY_BURY_LAG = '16'
+    # Run "mjall" (2026-11-29, 15 minutes, all eight together, one run on a route of its own: not an
+    # A/B): 47.3 ms a frame at 7,259 draws where the run before had 52.2 at 7,772, private bytes at
+    # most 26.6 GB (27.4), no error. Which of them gives how much is not measured.
+    # - The title's writes into guarded memory go through our own view without opening the block
+    #   (7.3 million copies and 4.0 million stores so in that run; 13,034 stores not understood
+    #   went the old way), and an asking of the write watch resets only the pages it found.
+    # - Renderer ports 6 and 7: the guards' lock shared by faults and refreshes, the refreshes'
+    #   planning beside the submitting thread, the heaps' records asked for at the title's submit.
+    # - Long refreshes are cut finer for the helper threads.
+    # - Picture: a texture slot left showing another texture after its swap was lost is made
+    #   again from its own after 120 frames (918 in that run); the decoration bakes are known by
+    #   their name too.
+    # The first four came into this tree unrun; a fork that runs them all pointed at them (README,
+    # credits). To go back: -More @{VICTORY_STORE_BESIDE='0'; VICTORY_COPY_BESIDE='0';
+    # VICTORY_ASK_NORESET='0'; VICTORY_PORT_GUARD='0'; VICTORY_PORT_JOURNAL='0'; VICTORY_FINE_TAKE='0';
+    # VICTORY_KEPT_SWEEP='0'; VICTORY_BAKE_BY_NAME='0'}
+    $settings.VICTORY_STORE_BESIDE = '1'; $settings.VICTORY_COPY_BESIDE = '1'; $settings.VICTORY_ASK_NORESET = '1'
+    $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'; $settings.VICTORY_FINE_TAKE = '1'
+    $settings.VICTORY_KEPT_SWEEP = '120'; $settings.VICTORY_BAKE_BY_NAME = '1'
 }
 # Without the ray-tracing structure builder the title's rays walked structures that were never
 # built, and the screen probes turned what they found into violet light: purple plants, bluish

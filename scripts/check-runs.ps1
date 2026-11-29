@@ -50,6 +50,16 @@ $specific = @{
     flipup    = @{ Show = @('slots shown late that waited for their texture''s upload') }
     thinmore  = @{ Must = @('translation behind the title''s submits'); Show = @('translation behind the title''s submits', 'the submitting thread''s frame: worked') }
     pack      = @{ Show = @('host lists alive', 'memory by owner (MB)') }
+    mjbase    = @{ Must = @('texture copies larger than their destination level, since the start', 'kept slots whose swap was lost'); Not = @('shader does not translate', 'runs its integer pipeline'); Show = @('programs move halves', 'the face formula pass needs no integer pipeline', 'as its unsigned twin', 'values the console converts', 'texture copies larger than their destination level, since the start', 'kept slots whose swap was lost', 'its swap was lost (VICTORY_KEPT_SWEEP)', 'a bake draw gets no texture pass', 'the pass ahead of a bake draw left due textures', 'the resolve''s views of depth (once)', 'the work spread over threads in them per frame') }
+    halves0   = @{ Not = @('shader does not translate'); Show = @('the face formula pass runs its', 'texture copies larger than their destination level, since the start', 'pipelines: ') }
+    clip0     = @{ Must = @('VICTORY_COPY_CLIP=0'); Show = @('texture copies larger than their destination level, since the start', 'kept slots whose swap was lost') }
+    keptsweep = @{ Must = @('kept slots whose swap was lost'); Show = @('kept slots whose swap was lost', 'its swap was lost (VICTORY_KEPT_SWEEP)') }
+    beside    = @{ Must = @('the title''s writes beside the guards, since the start'); Show = @('the title''s writes beside the guards, since the start', 'the submitting thread''s frame: worked', 'preparing split further per frame') }
+    noreset   = @{ Show = @('the submitting thread''s frame: worked', 'preparing split further per frame') }
+    ports67   = @{ Show = @('the submitting thread''s frame: worked', 'preparing split further per frame', 'the work spread over threads in them per frame') }
+    truedepth = @{ Show = @('the resolve''s views of depth (once)') }
+    rtstamps  = @{ Must = @('bvh trace summary'); Show = @('bvh trace summary', 'VICTORY_RT_STAMPS', 'waited for flights, per frame') }
+    rtband    = @{ Show = @('bvh trace summary') }
 }
 # In no run.
 $never = @(

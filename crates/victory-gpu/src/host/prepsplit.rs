@@ -53,6 +53,7 @@ pub(super) struct Marks(Instant);
 
 impl Marks {
     pub(super) fn begin() -> Marks {
+        WIDE_HERE.set(Some([0; W_FIELDS]));
         Marks(Instant::now())
     }
 
@@ -61,7 +62,68 @@ impl Marks {
         let now = Instant::now();
         STEPS_NS[part].fetch_add((now - self.0).as_nanos() as u64, Relaxed);
         self.0 = now;
+        if let Some(here) = WIDE_HERE.get() {
+            for (sum, n) in WIDE[part].iter().zip(here) {
+                sum.fetch_add(n, Relaxed);
+            }
+            WIDE_HERE.set((part != S_LAST).then_some([0; W_FIELDS]));
+        }
     }
+}
+
+/// Of a call of the work spread over threads (`crate::shadow`'s `wide`): the
+/// calling thread's own share (queueing the jobs, waking helpers, the jobs it
+/// took), in ns; its standing after that for the helpers' last pieces, in
+/// ns; calls; jobs it took; jobs.
+const W_OWN: usize = 0;
+const W_STAND: usize = 1;
+const W_CALLS: usize = 2;
+const W_TAKEN: usize = 3;
+const W_JOBS: usize = 4;
+const W_FIELDS: usize = 5;
+/// By part of the lists' steps; at [`S_PARTS`], calls on other threads or
+/// outside a preparing (the merge of what shaders wrote, for one).
+static WIDE: [[AtomicU64; W_FIELDS]; S_PARTS + 1] = [const { [const { AtomicU64::new(0) }; W_FIELDS] }; S_PARTS + 1];
+
+thread_local! {
+    /// The work spread over threads in the part of a preparing under way on
+    /// this thread (`None`: no preparing is).
+    static WIDE_HERE: Cell<Option<[u64; W_FIELDS]>> = const { Cell::new(None) };
+}
+
+/// A call of the work spread over threads is over: `own` was this thread's
+/// share, `stand` its standing for the helpers after it, `taken` of the
+/// `jobs` were its own.
+pub(crate) fn wide_done(own: std::time::Duration, stand: std::time::Duration, taken: usize, jobs: usize) {
+    let call = [own.as_nanos() as u64, stand.as_nanos() as u64, 1, taken as u64, jobs as u64];
+    match WIDE_HERE.get() {
+        Some(mut here) => {
+            for (sum, n) in here.iter_mut().zip(call) {
+                *sum += n;
+            }
+            WIDE_HERE.set(Some(here));
+        }
+        None => {
+            for (sum, n) in WIDE[S_PARTS].iter().zip(call) {
+                sum.fetch_add(n, Relaxed);
+            }
+        }
+    }
+}
+
+/// The work spread over threads of one part per frame, for the line, from
+/// its sums since the last line (taken out): "N calls (J jobs, T its own)
+/// X ms its own share, Y ms standing for the helpers' last pieces".
+fn wide_part(sums: &[AtomicU64; W_FIELDS], frames: f64) -> Option<String> {
+    let n = sums.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    let (own, stand, calls, taken, jobs) = (n[W_OWN], n[W_STAND], n[W_CALLS], n[W_TAKEN], n[W_JOBS]);
+    (calls > 0.0).then(|| {
+        format!(
+            "{calls:.0} calls ({jobs:.0} jobs, {taken:.0} its own) {:.2} its own share, {:.2} standing for the helpers' last pieces",
+            own / 1e6,
+            stand / 1e6
+        )
+    })
 }
 
 /// Kinds of the lists' steps, and what comes after the walk.
@@ -277,6 +339,15 @@ pub(super) fn line(frames: f64) {
         (0..C_PARTS).map(|i| format!("{} {:.2}", C_NAMES[i], card[i])).collect::<Vec<_>>().join(", "),
         (whole - heaps).max(0.0),
     );
+    let wide: Vec<String> = (0..=S_PARTS)
+        .filter_map(|i| {
+            let name = S_NAMES.get(i).copied().unwrap_or("other threads, or outside a preparing");
+            wide_part(&WIDE[i], frames).map(|said| format!("{name}: {said}"))
+        })
+        .collect();
+    if !wide.is_empty() {
+        tracing::info!("  the work spread over threads in them per frame, ms: {}", wide.join("; "));
+    }
     let kinds: Vec<f64> = KIND_NS.iter().map(ms).collect();
     let counts: Vec<f64> = KIND_N.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
     let walks = WALKS[0].swap(0, Relaxed) as f64 / frames;
@@ -353,6 +424,33 @@ mod tests {
         // Outside a planning nothing is under way, and nothing begins.
         card(C_LIST);
         assert!(CARD_PART.get().is_none());
+    }
+
+    /// The work spread over threads is counted to the part of the preparing
+    /// it was called in, and outside a preparing to the others'.
+    #[test]
+    fn work_spread_over_threads_goes_to_its_part() {
+        use std::time::Duration;
+        let before = WIDE[S_WALK].each_ref().map(|n| n.load(Relaxed));
+        let mut marks = Marks::begin();
+        marks.mark(S_AHEAD);
+        wide_done(Duration::from_micros(3), Duration::from_micros(5), 1, 4);
+        wide_done(Duration::from_micros(1), Duration::from_micros(2), 2, 2);
+        marks.mark(S_WALK);
+        let after = WIDE[S_WALK].each_ref().map(|n| n.load(Relaxed));
+        let got: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(got, [4_000, 7_000, 2, 3, 6]);
+        marks.mark(S_LAST);
+        assert!(WIDE_HERE.get().is_none(), "the preparing is over");
+        let others = WIDE[S_PARTS][W_CALLS].load(Relaxed);
+        wide_done(Duration::from_micros(1), Duration::ZERO, 1, 2);
+        assert!(WIDE[S_PARTS][W_CALLS].load(Relaxed) > others);
+        let sums = [6_000_000, 2_000_000, 4, 3, 8].map(AtomicU64::new);
+        assert_eq!(
+            wide_part(&sums, 2.0).as_deref(),
+            Some("2 calls (4 jobs, 2 its own) 3.00 its own share, 1.00 standing for the helpers' last pieces")
+        );
+        assert_eq!(wide_part(&sums, 2.0), None, "taken out by the line");
     }
 
     #[test]

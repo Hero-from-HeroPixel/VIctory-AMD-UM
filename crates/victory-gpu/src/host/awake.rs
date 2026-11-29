@@ -184,7 +184,10 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 continue;
             }
             // Never more than two on the way.
-            if value >= 2 && fence.GetCompletedValue() + 2 <= value {
+            // (A removed device answers u64::MAX, which plus 2 overflowed:
+            // a panic in a debug build. It is not behind; the next Signal
+            // fails and ends the thread.)
+            if value >= 2 && fence.GetCompletedValue().saturating_add(2) <= value {
                 result = fence.SetEventOnCompletion(value - 1, event);
                 if result.is_ok() {
                     WaitForSingleObject(event, 1000);

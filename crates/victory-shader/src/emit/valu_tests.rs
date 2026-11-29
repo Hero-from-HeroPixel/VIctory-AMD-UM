@@ -47,6 +47,43 @@ const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
     0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
 }
 
+/// VOP1 SDWA `op_sdwa vdst, vsrc0 dst_sel dst_unused src0_sel`.
+const fn vop1_sdwa(
+    op: u16,
+    vdst: u8,
+    vsrc0: u8,
+    dst_sel: u8,
+    dst_unused: u8,
+    src0_sel: u8,
+) -> [u32; 2] {
+    [
+        vop1(op, vdst, 0xF9),
+        vsrc0 as u32
+            | (dst_sel as u32 & 7) << 8
+            | (dst_unused as u32 & 3) << 11
+            | (src0_sel as u32 & 7) << 16,
+    ]
+}
+
+/// VOP2 SDWA `op_sdwa vdst, vsrc0, vsrc1 dst_sel dst_unused src0_sel src1_sel`.
+const fn vop2_sdwa(
+    op: u8,
+    vdst: u8,
+    vsrc0: u8,
+    vsrc1: u8,
+    dst: (u8, u8),
+    src_sel: [u8; 2],
+) -> [u32; 2] {
+    [
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | 0xF9,
+        vsrc0 as u32
+            | (dst.0 as u32 & 7) << 8
+            | (dst.1 as u32 & 3) << 11
+            | (src_sel[0] as u32 & 7) << 16
+            | (src_sel[1] as u32 & 7) << 24,
+    ]
+}
+
 /// VOP3 `op vdst, src0, src1, src2` (no modifiers).
 const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
     vop3_mod(op, vdst, src0, src1, src2, 0, 0, 0, false)
@@ -158,13 +195,19 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         code,
     };
 
+    lower_cs(&native)
+}
+
+/// `native` lowered to DXIL as a compute shader, validated when the
+/// validator is there.
+fn lower_cs(native: &NativeProgram) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-    let io = io::raise(&p, &native).expect("io::raise");
+    let io = io::raise(&p, native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
+        native,
         p: &p,
         st: &st,
         io: &io,
@@ -268,6 +311,118 @@ fn run_cases_on(
     assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
 }
 
+/// A program that reads a 16-bit word through the R16_UINT table view at
+/// dword 8 (`buffer_load_format_d16_x`) and writes it and three more as four
+/// 16-bit words through the R16G16B16A16_UINT table view at dword 0
+/// (`buffer_store_format_d16_xyzw`). The words are NaNs as halves
+/// (0x7e01, 0xffff), which a float view does not keep.
+fn uint16_table_program() -> NativeProgram {
+    let words = [
+        s_mov_b32(5, 128), // high word of the table address
+        s_load_dwordx4(8, 4)[0],
+        s_load_dwordx4(8, 4)[1],
+        s_load_dwordx4(12, 4)[0],
+        s_load_dwordx4(12, 4)[1] | 32, // the second view of the table
+        vop1(1, 0, 128),               // element index 0
+        0xE200_2000,
+        0x8003_0100, // buffer_load_format_d16_x v1, v0, s[12:15], 0 idxen
+        vop1(1, 2, 255),
+        0xffff_0001,
+        0xE21C_2000,
+        0x8002_0100, // buffer_store_format_d16_xyzw v[1:2], v0, s[8:11], 0 idxen
+        S_ENDPGM,
+    ];
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: [ResourceType::Uav, ResourceType::Srv]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: index as u32 * 8,
+                lower_bound: index as u32,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            })
+            .collect(),
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    }
+}
+
+/// The views of [`uint16_table_program`] as `super::translate_table_uint16`
+/// is told them.
+static UINT16_TABLE: [super::TableUint16; 2] = [
+    super::TableUint16 { slot: 0, offset_dwords: 0, components: 4 },
+    super::TableUint16 { slot: 0, offset_dwords: 8, components: 1 },
+];
+
+#[test]
+fn table_uint16_views_keep_their_words() {
+    use super::host::Stride;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
+    let native = uint16_table_program();
+    let shader = super::with_table_uint16(&UINT16_TABLE, || lower_cs(&native));
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("integer pipeline");
+    let results = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+                views: &[
+                    View::Uint16x4Uav(1),
+                    View::Buffer {
+                        data: &[0x1234_7e01, 0],
+                        stride: Stride::Format(DXGI_FORMAT_R16_UINT, 2),
+                    },
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("integer dispatch");
+    assert_eq!(results[0], [0x0000_7e01, 0xffff_0001]);
+}
+
+/// The views named for the integer translation change only that
+/// translation: told views the program does not have (another root
+/// parameter, another place in the table), it is the plain one, byte for
+/// byte.
+#[test]
+fn table_uint16_views_elsewhere_leave_the_translation_alone() {
+    static ELSEWHERE: [super::TableUint16; 2] = [
+        super::TableUint16 { slot: 1, offset_dwords: 0, components: 4 },
+        super::TableUint16 { slot: 0, offset_dwords: 16, components: 1 },
+    ];
+    let native = uint16_table_program();
+    let plain = lower_cs(&native);
+    let elsewhere = super::with_table_uint16(&ELSEWHERE, || lower_cs(&native));
+    assert_eq!(plain.dxil, elsewhere.dxil);
+    let integer = super::with_table_uint16(&UINT16_TABLE, || lower_cs(&native));
+    assert_ne!(plain.dxil, integer.dxil);
+    // And it is put back after.
+    assert_eq!(plain.dxil, lower_cs(&native).dxil);
+}
+
 #[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
@@ -299,6 +454,32 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     run_cases(&high, &inputs, |backend, _, _, got| {
         assert_eq!(got, 0, "{backend}: high dword");
     });
+}
+
+/// `s_min` and `s_max` set SCC to the comparison of their operands: also when the result is
+/// zero, and not when the operands are equal.
+#[test]
+fn scalar_min_max_pass_the_comparison_to_conditional_select() {
+    // The flags of s_min_i32, s_min_u32, s_max_i32, s_max_u32.
+    let cases = [
+        ([0, 5, 0, 0], [1, 1, 0, 0]),
+        ([5, 0, 0, 0], [0, 0, 1, 1]),
+        ([7, 7, 0, 0], [0, 0, 0, 0]),
+        ([u32::MAX, 1, 0, 0], [1, 0, 0, 1]),
+        ([1, 0x8000_0000, 0, 0], [0, 1, 1, 0]),
+        ([0x8000_0000, 0, 0, 0], [1, 0, 0, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x06..=0x09).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_min/max s2, s0, s1
+            sop2(0x0A, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
+        });
+    }
 }
 
 fn is_f16_nan(bits: u16) -> bool {
@@ -1983,6 +2164,32 @@ fn v_cvt_f32_f64_matches_ieee754() {
     });
 }
 
+/// A rounding mode set for 16-bit floats (`s_round_mode`, `s_setreg` of
+/// `HW_REG_MODE`), also inside a whole-wave section, rounds the later
+/// `v_cvt_f16_f32`: toward zero, then back to nearest even.
+#[test]
+fn whole_wave_sections_keep_rounding_mode_changes() {
+    let save = 0xBE86_3DC1; // s_or_saveexec_b32 s6, -1
+    let restore = s_mov_b32(126, 6);
+    let inputs = [[0x3F7F_FFFF, 0, 0, 0], [0xBF7F_FFFF, 0, 0, 0]];
+    let convert = vop1(0x0A, 0, sgpr(0)); // v_cvt_f16_f32 v0, s0
+
+    let toward_zero = [save, 0xBFA4_000C, restore, convert]; // s_round_mode 0xc
+    run_cases(&build_valu_cs(&toward_zero), &inputs, |backend, i, _, got| {
+        assert_eq!(got & 0xffff, [0x3bff, 0xbbff][i], "{backend}");
+    });
+
+    #[rustfmt::skip]
+    let nearest = [
+        save, 0xBFA4_000C, restore,
+        save, 0xBA80_0881, 0, restore, // s_setreg_imm32_b32 HW_REG_MODE[3:2], 0
+        convert,
+    ];
+    run_cases(&build_valu_cs(&nearest), &inputs, |backend, i, _, got| {
+        assert_eq!(got & 0xffff, [0x3c00, 0xbc00][i], "{backend}");
+    });
+}
+
 #[test]
 fn whole_wave_f64_sum_and_cvt_f32_f64() {
     let s_or_saveexec_b32 =
@@ -2231,5 +2438,238 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             let same = was == is || x.is_nan() && y.is_nan() || !exact && x == 0.0 && y == 0.0;
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
+    }
+}
+
+/// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_offset` (soffset = null).
+const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        (125 << 25) | (byte_offset & 0x1F_FFFF),
+    ]
+}
+
+/// Lowers a 4-thread wave32 compute shader whose descriptors live in a
+/// `RootType::Table` at `s4` (the thread index in `v0`), for
+/// `waterfall_tests::run`.
+fn build_table_cs(body: &[u32], used: Vec<UsedResource>) -> Result<HostShader, crate::ShaderError> {
+    let mut words = Vec::new();
+    words.push(s_mov_b32(5, 0x80)); // s5 = 0
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+            threads: [4, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })?;
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        written: Default::default(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    Ok(shader)
+}
+
+/// A buffer view at entry `entry` (8 dwords each) of the table at `s4`.
+fn table_buffer(kind: ResourceType, entry: u32) -> UsedResource {
+    UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 8 * entry,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    }
+}
+
+/// `buffer_load_ubyte/sbyte/ushort/sshort` read the bytes they address,
+/// through a raw view and through a constant buffer view alike: not the
+/// whole dword that holds them.
+#[test]
+fn cbv_byte_and_halfword_loads_read_the_addressed_bytes() {
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // input at table[0]
+    body.extend(s_load_dwordx4_off(12, 4, 32)); // raw UAV at table[1]
+    // Each thread reads at byte 12 + thread id. Thread 3's halfword spans
+    // two 16-byte constant-buffer rows. Keep all four results in v[2:5].
+    for (dst, op) in [(2, 0x08), (3, 0x09), (4, 0x0a), (5, 0x0b)] {
+        body.extend([0xe000_1000 | op << 18 | 12, 0x8002_0000 | dst << 8]);
+    }
+    body.push(0x340c_0084); // v_lshlrev_b32 v6, 4, v0
+    body.extend([0xe078_1000, 0x8003_0206]); // store v[2:5] at byte v6
+    let mut data = [0u32; 64]; // one 256-byte D3D12 CBV
+    data[3] = 0x807f_fe01;
+    data[4] = 0x1234_56ab;
+    #[rustfmt::skip]
+    let expected = [
+        1, 1, 0xfe01, 0xffff_fe01,
+        0xfe, 0xffff_fffe, 0x7ffe, 0x7ffe,
+        0x7f, 0x7f, 0x807f, 0xffff_807f,
+        0x80, 0xffff_ff80, 0xab80, 0xffff_ab80,
+    ];
+    let raw = View::Buffer { data: &data, stride: super::host::Stride::Raw };
+    for (kind, input) in [(ResourceType::Srv, raw), (ResourceType::Cbv, View::Cbv(&data))] {
+        let used = vec![table_buffer(kind, 0), table_buffer(ResourceType::Uav, 1)];
+        let shader = build_table_cs(&body, used).expect("lower");
+        let results = super::waterfall_tests::run(&shader, &[input, View::RawUav(16)]);
+        assert!(!results.is_empty(), "no SM 6.6 device available");
+        for (backend, words) in results {
+            assert_eq!(words, expected, "{backend} {kind:?} readback");
+        }
+    }
+}
+
+/// A store or an atomic through a constant buffer view does not translate
+/// (it was taken for a load into the data registers).
+#[test]
+fn cbv_writes_report_the_instruction_offset() {
+    for op in [0x18, 0x32] {
+        // buffer_store_byte and buffer_atomic_add
+        let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+        body.extend([0xe000_1000 | op << 18, 0x8002_0000]);
+        let used = vec![table_buffer(ResourceType::Cbv, 0)];
+        assert!(
+            matches!(
+                build_table_cs(&body, used),
+                Err(crate::ShaderError::Unsupported {
+                    offset: 12,
+                    what: "a write through a constant buffer view"
+                })
+            ),
+            "opcode {op:#x}"
+        );
+    }
+}
+
+/// A 16-bit SDWA result to WORD_0 with UNUSED_SEXT copies its bit 15 into
+/// the high word; the other destination modes keep what they did.
+#[test]
+fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
+    // SDWA dst_sel: 4 = WORD_0, 5 = WORD_1.
+    // SDWA dst_unused: 0 = UNUSED_PAD, 1 = UNUSED_SEXT, 2 = UNUSED_PRESERVE.
+    // v0 is seeded from v4 (0xABCD_1234) so the three modes differ.
+    let seed = 0xABCD_1234u32;
+
+    // v_cvt_i16_f16_sdwa v0, v1 dst_sel:WORD_0 dst_unused:UNUSED_SEXT src0_sel:WORD_0
+    let mut body = vec![vop1(0x001, 0, vgpr(4))];
+    body.extend_from_slice(&vop1_sdwa(0x053, 0, 1, 4, 1, 4));
+    let cvt_sext = build_valu_cs(&body);
+    let cvt_cases: &[(u32, u32)] = &[
+        (0xBC00, 0xFFFF_FFFF), // -1.0 -> -1i16 sign-extended to -1i32
+        (0xF800, 0xFFFF_8000), // -32768.0 -> -32768i16 sign-extended
+        (0x3C00, 0x0000_0001), // +1.0 -> +1i16 (the old high word cleared)
+        (0x7BFF, 0x0000_7FFF), // +65504.0 -> saturated +32767i16
+        (0x0000, 0x0000_0000), // 0.0 -> 0
+    ];
+    let cvt_in: Vec<[u32; 4]> = cvt_cases.iter().map(|&(x, _)| [x, 0, 0, seed]).collect();
+    run_cases(&cvt_sext, &cvt_in, |backend, i, inp, got| {
+        let want = cvt_cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_cvt_i16_f16_sdwa({:#06x}, WORD_0, UNUSED_SEXT) = {got:#010x}, want {want:#010x}",
+            inp[0],
+        );
+    });
+
+    // v_cvt_norm_i16_f16_sdwa v0, v1 dst_sel:WORD_0 dst_unused:UNUSED_SEXT src0_sel:WORD_1
+    let mut body = vec![vop1(0x001, 0, vgpr(4))];
+    body.extend_from_slice(&vop1_sdwa(0x063, 0, 1, 4, 1, 5));
+    let norm_sext = build_valu_cs(&body);
+    let norm_cases: &[(u32, u32)] = &[
+        (0xBC00_3C00, 0xFFFF_8001), // high half -1.0 -> -32767i16 sign-extended
+        (0x3C00_BC00, 0x0000_7FFF), // high half +1.0 -> +32767i16
+    ];
+    let norm_in: Vec<[u32; 4]> = norm_cases.iter().map(|&(x, _)| [x, 0, 0, seed]).collect();
+    run_cases(&norm_sext, &norm_in, |backend, i, inp, got| {
+        let want = norm_cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_cvt_norm_i16_f16_sdwa({:#010x}, WORD_0, UNUSED_SEXT) = {got:#010x}, want {want:#010x}",
+            inp[0],
+        );
+    });
+
+    // v_add_f16_sdwa v0, v1, v2 dst_sel:WORD_0 dst_unused:UNUSED_SEXT src0_sel:WORD_0 src1_sel:WORD_0
+    let mut body = vec![vop1(0x001, 0, vgpr(4))];
+    body.extend_from_slice(&vop2_sdwa(0x32, 0, 1, 2, (4, 1), [4, 4]));
+    let add_sext = build_valu_cs(&body);
+    let add_cases: &[(u32, u32, u32)] = &[
+        (0xBC00, 0xC000, 0xFFFF_C200), // -1.0 + -2.0 = -3.0 (bit 15 set: sign-extended)
+        (0x3C00, 0x4000, 0x0000_4200), // +1.0 + +2.0 = +3.0 (bit 15 clear)
+    ];
+    let add_in: Vec<[u32; 4]> = add_cases.iter().map(|&(a, b, _)| [a, b, 0, seed]).collect();
+    run_cases(&add_sext, &add_in, |backend, i, inp, got| {
+        let want = add_cases[i].2;
+        assert_eq!(
+            got, want,
+            "{backend}: v_add_f16_sdwa({:#06x}, {:#06x}, WORD_0, UNUSED_SEXT) = {got:#010x}, want {want:#010x}",
+            inp[0], inp[1],
+        );
+    });
+
+    // The other modes on v_cvt_i16_f16_sdwa(-1.0): WORD_0 + PAD -> 0x0000_FFFF,
+    // WORD_0 + PRESERVE -> 0xABCD_FFFF, WORD_1 + PAD or SEXT -> 0xFFFF_0000,
+    // WORD_1 + PRESERVE -> 0xFFFF_1234, DWORD -> 0x0000_FFFF.
+    let modes: &[(u8, u8, u32)] = &[
+        (4, 0, 0x0000_FFFF),
+        (4, 2, 0xABCD_FFFF),
+        (5, 0, 0xFFFF_0000),
+        (5, 1, 0xFFFF_0000),
+        (5, 2, 0xFFFF_1234),
+        (6, 0, 0x0000_FFFF),
+    ];
+    for &(dst_sel, dst_unused, want) in modes {
+        let mut body = vec![vop1(0x001, 0, vgpr(4))];
+        body.extend_from_slice(&vop1_sdwa(0x053, 0, 1, dst_sel, dst_unused, 4));
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &[[0xBC00, 0, 0, seed]], |backend, _, _, got| {
+            assert_eq!(
+                got, want,
+                "{backend}: v_cvt_i16_f16_sdwa(-1.0, dst_sel={dst_sel}, dst_unused={dst_unused}) = {got:#010x}, want {want:#010x}",
+            );
+        });
     }
 }

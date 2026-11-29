@@ -721,11 +721,14 @@ mod tests {
             assert!(now[..64].iter().chain(&now[128..]).all(|&b| b == 0xaa));
 
             // The loop, its first line in memory nothing opens (a page of its own: the first
-            // one is remembered as writable on this thread).
+            // one is remembered as writable on this thread). It is taken before the first is
+            // given back: taken after, it can come at the very address just freed, where the
+            // remembered answer says "writable" and the write into it ends the test process.
             GUARDED.store(0, Relaxed);
-            VirtualFree(page.cast(), 0, MEM_RELEASE);
+            let first = page;
             let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
             assert!(!page.is_null());
+            VirtualFree(first.cast(), 0, MEM_RELEASE);
             let text = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(text, 0);
             let the_loop = [0x0fu8, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3];

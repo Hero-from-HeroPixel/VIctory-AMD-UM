@@ -682,11 +682,13 @@ pub(crate) mod refused {
 /// each stage). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// object `out` names and draws with it; on failure it creates the same
+/// pipeline the usual way, from the shaders' other compilation (counted in
+/// [`refused`]: compute 2,689 of 2,689 refusals followed so, graphics 25,175
+/// of 25,450 with every stage among the programs created after), so nothing
+/// is missing for it. The calls fail as they always did, with `out` null,
+/// and the first ones log the description's words and what its first word
+/// points at.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(

@@ -30,7 +30,15 @@ pub mod structure;
 /// 4: `v_div_fixup_f32` lets a zero numerator or an infinite denominator
 /// win over a NaN quotient, and a `v_cndmask_b32` on a mask held as a
 /// number asks for the console's lanes (VIctory-NVIDIA feb90ad, e399f15).
-pub const TRANSLATOR_VERSION: u32 = 4;
+///
+/// 5: `s_min`/`s_max` set SCC to their comparison; byte and halfword loads
+/// through a constant buffer view read their own bytes; whole-wave sections
+/// keep which lane a value from before them came from; SDWA WORD_0 with
+/// UNUSED_SEXT sign-extends; instance and procedural node tests answer all
+/// ones; f16 inline constants in whole-wave sections; the POPS collision
+/// id seeds wave id 1 (VIctory-NVIDIA 532127a, b8a10fc, 6bb83a7, c8c8913,
+/// a265798, 4368743). `VICTORY_QUAD_GUARD=1` has a cache key of its own.
+pub const TRANSLATOR_VERSION: u32 = 5;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

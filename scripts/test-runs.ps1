@@ -4,7 +4,8 @@
 #   scripts\test-runs.ps1 -Exe <path> -Run defaults,filephys                   only these
 #   scripts\test-runs.ps1 -Exe <path> -Run next                                the runs that follow the first round
 #   scripts\test-runs.ps1 -Exe <path> -Run corpus                              the runs that came of reading the Whiplash corpus
-#   scripts\test-runs.ps1 -List                                               what the runs are
+#   scripts\test-runs.ps1 -Exe <path> -Run fixes                               the runs for the fixes of the night of 2026-11-28
+#   scripts\test-runs.ps1 -List                                              what the runs are
 # Before each run it says what to do and waits for Enter (s skips the run, q ends). Close the game
 # by its window when the run's time is up; the script then asks what you saw (one line, kept
 # beside the log) and goes on to the next run.
@@ -152,6 +153,43 @@ $runs = @(
        About = 'A frame waits at most 50 ms for pipelines being made, not 500: three of the long frames of earlier runs were one such wait each.'
        Do = 'The usual route with a drive into parts of the map you have not been in today (new pipelines).'
        Look = 'Hitches: fewer or as before. Objects missing for a moment where they were not (their pipeline was not waited for).' }
+    # The runs for the fixes of the night of 2026-11-28 (-Run fixes), in this order: the first is
+    # this build's first start (every shader translated again: the translator's version is 5).
+    @{ Name = 'fixes'; Minutes = 0; Extra = $true; Fixes = $true
+       More = @{ VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0' }
+       About = 'The first start with the fixes: every shader is translated again and every pipeline made anew. The translator fixes and the face formula pass''s integer pipeline are on with nothing set.'
+       Do = 'Load your save and stand still until the picture is whole (the frame line''s "being made" is 0); it can take many minutes. Then go to people: look at faces close, at a middle distance and far, and stay there a minute (remember the place: the next run goes back to it). Then a short walk and a drive past traffic. LAST: open the pause menu and close it again, twice (another tester''s game ends there), then close the game. No frame time of this run counts.'
+       Look = 'Faces at a middle distance: right now, or green / wrong as before? Anything that was right and is wrong now (vehicles, plants, water, clothes, the HUD). Did the pause menu end the game?' }
+    @{ Name = 'faces0'; Minutes = 4; Extra = $true; Fixes = $true
+       More = @{ VICTORY_FORMULA_INTEGER = '0' }
+       About = 'The face formula pass''s integer pipeline turned off: the same place as in "fixes", to see that a change of the faces is this fix''s and nothing else''s.'
+       Do = 'Go to the same people at the same distances as in "fixes" and stay a minute; then close the game.'
+       Look = 'Faces at a middle distance against the run before: the same, or worse here?' }
+    @{ Name = 'quadguard'; Minutes = 6; Extra = $true; Fixes = $true
+       More = @{ VICTORY_QUAD_GUARD = '1' }
+       About = 'OFF unless set. Pixel programs that read a neighbouring pixel inside a branch take their own value where the neighbour is not running, in place of a stale one (5,587 of the title''s shaders have such reads). The pixel shaders are translated once more at the start: wait for the picture. Its price would show as shimmering or over-sharp texture at the edges of leaves and fences.'
+       Do = 'Wait until the picture is whole. Then: the faces again; cars in the sun (paint, glass); bright lights and the sun through trees (bloom); plants, fences and hair close up.'
+       Look = 'White or bright specks, faces, car paint: better, worse or the same as in "fixes"? Edges of leaves, fences and hair: shimmer or over-sharp?' }
+    @{ Name = 'awake'; Minutes = 5; Extra = $true; Fixes = $true
+       More = @{ VICTORY_CARD_AWAKE = 'turns' }
+       About = 'play.ps1 keeps the card''s clocks up between submissions; here it is on for 20 s and off for 20 s in turns. On an NVIDIA card the frame rate was HIGHER with it off (19.0 against 17.4), and it was never measured here.'
+       Do = 'Wait until the picture is whole, then STAND STILL outdoors with the camera still for the whole run: the turns are compared.'
+       Look = 'Does the picture run smoother or rougher every 20 s?' }
+    @{ Name = 'rtanswer'; Minutes = 6; Extra = $true; Fixes = $true; RayTracing = $true
+       More = @{ VICTORY_BVH_TRACE = '1' }
+       About = 'With -RayTracing: the two ray-tracing fixes are on (a structure''s compacted size answered at once, so that a structure is not copied over its neighbours; structure views in heap memory give their address). The ray-tracing shaders are translated again at the start.'
+       Do = 'Wait until the picture is whole. A minute standing outdoors, then walk into a lit interior and out again, then a short drive. The same route in the next two runs.'
+       Look = 'White specks: fewer, none, or as before? Lighting indoors. How it runs against ray tracing before.' }
+    @{ Name = 'rtanswer0'; Minutes = 6; Extra = $true; Fixes = $true; RayTracing = $true
+       More = @{ VICTORY_BVH_TRACE = '1'; VICTORY_BVH_SIZE_ANSWER = '0' }
+       About = 'With -RayTracing and the size answer turned OFF: the comparison for "rtanswer" (the structure views'' fix stays on).'
+       Do = 'The same route as in "rtanswer".'
+       Look = 'White specks and the lighting against the run before: more here?' }
+    @{ Name = 'rtfaults'; Minutes = 6; Extra = $true; Fixes = $true; RayTracing = $true
+       More = @{ VICTORY_BVH_TRACE = '1'; VICTORY_BVH_FAULTS_ALL = '8192' }
+       About = 'With -RayTracing: four times as many pages may be brought in for the ray walkers (the 2,048 allowed were all taken in 32 of 34 samples of the last ray-tracing run, and 120-131 pages a frame had no copy).'
+       Do = 'The same route as in "rtanswer".'
+       Look = 'White specks against "rtanswer". Does the game stall or end (memory)?' }
 )
 
 if ($List) {
@@ -175,6 +213,7 @@ $names = $runs | ForEach-Object { $_.Name }
 $wanted = if ($Run -contains 'all') { $runs | Where-Object { -not $_.Extra } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'next') { $runs | Where-Object { $_.Next } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'corpus') { $runs | Where-Object { $_.Corpus } | ForEach-Object { $_.Name } }
+    elseif ($Run -contains 'fixes') { $runs | Where-Object { $_.Fixes } | ForEach-Object { $_.Name } }
     else { $Run }
 $unknown = $wanted | Where-Object { $_ -notin $names }
 if ($unknown) { Write-Host "No run named $($unknown -join ', '). The runs: $($names -join ', ')."; exit 1 }

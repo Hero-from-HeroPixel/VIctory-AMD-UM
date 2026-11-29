@@ -678,6 +678,19 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // `RtlVirtualUnwind` reads the whole frame the function's
+            // unwind codes describe above the stack pointer (or above its
+            // frame register), and the return address after it. From a
+            // wrong place (a thread paused where its registers say little,
+            // a frame read wrong) that ran past the stack's top into
+            // memory reserved and never committed, and faulted in ntdll on
+            // the profiler's thread. A step that may read outside the
+            // stack, or whose reach cannot be told, ends the walk.
+            // SAFETY: `entry` is the lookup's, of `image`.
+            match unsafe { step_reach(context, image, entry) } {
+                Some((from, to)) if from >= low as u64 && to <= high as u64 => {}
+                _ => break,
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
@@ -698,6 +711,165 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+/// The stack `RtlVirtualUnwind` may read to unwind one frame of the
+/// function `entry` (of the image at `image`) from `context`: the lowest
+/// address it starts from and the end of the highest byte. `None` when it
+/// cannot be told (unwind data of a kind not known here, a chain too long,
+/// a machine frame that is not the last thing unwound).
+///
+/// The bound is taken over every way the unwinder may go, which is never
+/// less than the way it goes: from the stack pointer, and from the frame
+/// register less its offset once the frame register may be set (outside
+/// the prolog, or past its `UWOP_SET_FPREG` code, or in a chained entry,
+/// whose prolog is behind), it may read every push, allocation and saved
+/// register the codes of the entry and of its chain name, and the return
+/// address after them; an epilog it is inside reads a part of the same.
+///
+/// # Safety
+/// `entry` is a function table entry `RtlLookupFunctionEntry` returned with
+/// `image`; its unwind data is read.
+unsafe fn step_reach(
+    context: &CONTEXT,
+    image: u64,
+    entry: *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY,
+) -> Option<(u64, u64)> {
+    const UNW_FLAG_CHAININFO: u8 = 4;
+    // The context's integer registers in the order unwind codes number them.
+    let registers = [
+        context.Rax,
+        context.Rcx,
+        context.Rdx,
+        context.Rbx,
+        context.Rsp,
+        context.Rbp,
+        context.Rsi,
+        context.Rdi,
+        context.R8,
+        context.R9,
+        context.R10,
+        context.R11,
+        context.R12,
+        context.R13,
+        context.R14,
+        context.R15,
+    ];
+    let rsp = context.Rsp;
+    // SAFETY: the caller's entry.
+    let (begin, mut info) = unsafe { ((*entry).BeginAddress, (*entry).Anonymous.UnwindData) };
+    let prolog_at = context.Rip.wrapping_sub(image + u64::from(begin));
+    // Bytes the codes move the stack pointer by, and the end of the highest
+    // saved register, from the frame the unwinder reads from.
+    let (mut moved, mut saved) = (0u64, 0u64);
+    // The lowest and highest place the unwinder may read the frame from.
+    let (mut lowest, mut highest) = (rsp, rsp);
+    let mut machine = false;
+    for depth in 0..32 {
+        if machine {
+            // A machine frame takes the stack pointer from memory: nothing
+            // after it can be bounded.
+            return None;
+        }
+        // An entry whose data names another entry (the lowest bit set).
+        if info & 1 != 0 {
+            // SAFETY: a function table entry of the image (12 bytes).
+            info = unsafe { ((image + u64::from(info & !1)) as *const u32).add(2).read_unaligned() };
+        }
+        // SAFETY: the unwind information the entry names, in the image.
+        let header = unsafe { ((image + u64::from(info)) as *const [u8; 4]).read_unaligned() };
+        let (version, flags) = (header[0] & 7, header[0] >> 3);
+        let (prolog, count) = (u64::from(header[1]), usize::from(header[2]));
+        let (register, offset) = (usize::from(header[3] & 15), u64::from(header[3] >> 4) * 16);
+        if !(1..=2).contains(&version) {
+            return None;
+        }
+        // SAFETY: the codes follow the header.
+        let codes = unsafe { std::slice::from_raw_parts((image + u64::from(info) + 4) as *const u16, count) };
+        let slot = |i: usize| codes.get(i).copied().map(u64::from);
+        // Where in the prolog the frame register is set.
+        let mut set_at = None;
+        let mut i = 0;
+        while i < count {
+            let code = codes[i];
+            let (op, op_info) = ((code >> 8) & 15, u64::from(code >> 12));
+            if machine {
+                return None;
+            }
+            i += match op {
+                // UWOP_PUSH_NONVOL
+                0 => {
+                    moved += 8;
+                    1
+                }
+                // UWOP_ALLOC_LARGE
+                1 if op_info == 0 => {
+                    moved += slot(i + 1)? * 8;
+                    2
+                }
+                1 if op_info == 1 => {
+                    moved += slot(i + 1)? | slot(i + 2)? << 16;
+                    3
+                }
+                // UWOP_ALLOC_SMALL
+                2 => {
+                    moved += op_info * 8 + 8;
+                    1
+                }
+                // UWOP_SET_FPREG: the stack pointer becomes the frame's
+                // base (below).
+                3 => {
+                    set_at = Some(u64::from(code & 0xff));
+                    1
+                }
+                // UWOP_SAVE_NONVOL, UWOP_SAVE_NONVOL_FAR
+                4 => {
+                    saved = saved.max(slot(i + 1)? * 8 + 8);
+                    2
+                }
+                5 => {
+                    saved = saved.max((slot(i + 1)? | slot(i + 2)? << 16) + 8);
+                    3
+                }
+                // UWOP_EPILOG (version 2): where epilogs are, nothing read.
+                6 if version == 2 => 2,
+                // UWOP_SAVE_XMM128, UWOP_SAVE_XMM128_FAR
+                8 => {
+                    saved = saved.max(slot(i + 1)? * 16 + 16);
+                    2
+                }
+                9 => {
+                    saved = saved.max((slot(i + 1)? | slot(i + 2)? << 16) + 16);
+                    3
+                }
+                // UWOP_PUSH_MACHFRAME: the return address and stack pointer
+                // the processor pushed, after an error code if `op_info`.
+                10 => {
+                    moved += op_info * 8 + 40;
+                    machine = true;
+                    1
+                }
+                _ => return None,
+            };
+        }
+        // The frame register holds this frame's base once the prolog has
+        // set it: in the first entry past the prolog or past the code that
+        // sets it, in a chained one always.
+        if register != 0 && (depth > 0 || prolog_at >= prolog || set_at.is_some_and(|at| prolog_at >= at)) {
+            let base = registers[register].wrapping_sub(offset);
+            (lowest, highest) = (lowest.min(base), highest.max(base));
+        }
+        if flags & UNW_FLAG_CHAININFO == 0 {
+            // The return address after the frame (a machine frame holds it).
+            let reach = (moved + if machine { 0 } else { 8 }).max(saved);
+            return Some((lowest, highest.checked_add(reach)?));
+        }
+        // The chained entry follows the codes, at an even count of them.
+        let at = image + u64::from(info) + 4 + 2 * ((count as u64 + 1) & !1);
+        // SAFETY: the chained function table entry (12 bytes) in the image.
+        info = unsafe { (at as *const u32).add(2).read_unaligned() };
+    }
+    None
 }
 
 /// `module+rva`, or the bare address.
@@ -884,6 +1056,141 @@ mod tests {
         let captured = capture_frames();
         std::hint::black_box(&captured);
         captured
+    }
+
+    /// `then` of this thread's context, taken inside this function (which
+    /// has a frame of its own, alive while `then` runs below it), and its
+    /// stack's bounds.
+    #[inline(never)]
+    fn here<R>(then: impl FnOnce(CONTEXT, usize, usize) -> R) -> R {
+        let (mut low, mut high) = (0, 0);
+        // SAFETY: a zeroed CONTEXT is valid; both calls write ours.
+        let context = unsafe {
+            let mut context = Aligned16(std::mem::zeroed());
+            RtlCaptureContext(&mut context.0);
+            GetCurrentThreadStackLimits(&mut low, &mut high);
+            context
+        };
+        let got = then(context.0, low, high);
+        std::hint::black_box(&context);
+        got
+    }
+
+    /// Each step of a walk of this thread reads no higher than the bound
+    /// [`step_reach`] gave it: the return address lies under its end.
+    #[test]
+    fn every_step_of_a_walk_stays_inside_its_reach() {
+        here(walk_checking_reach);
+    }
+
+    fn walk_checking_reach(context: CONTEXT, low: usize, high: usize) {
+        let mut aligned = Aligned16(context);
+        let context = &mut aligned.0;
+        let mut steps = 0;
+        while steps < MAX_FRAMES && context.Rip != 0 {
+            let mut image = 0;
+            // SAFETY: as in `unwind_into`.
+            let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: the lookup's entry.
+            let (from, to) = unsafe { step_reach(context, image, entry) }.expect("a frame of known unwind data");
+            assert!(from >= low as u64 && to <= high as u64, "step {steps}: {from:#x}..{to:#x} outside {low:#x}..{high:#x}");
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: as in `unwind_into`.
+            unsafe {
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, context, &mut data, &mut frame, null_mut())
+            };
+            assert!(context.Rsp <= to, "step {steps}: the return address came from {:#x}, past {to:#x}", context.Rsp - 8);
+            steps += 1;
+        }
+        assert!(steps >= 2, "walked {steps} frames");
+    }
+
+    /// A stack whose top is a few bytes above the stack pointer: the first
+    /// step would read past it, so the walk ends at the first frame. (The
+    /// test thread's stack goes on above, so it would not fault here; on a
+    /// paused thread read from a wrong place it did.)
+    #[test]
+    fn a_step_that_would_read_past_the_stack_ends_the_walk() {
+        here(stops_at_the_bounds);
+    }
+
+    fn stops_at_the_bounds(context: CONTEXT, low: usize, high: usize) {
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(context, low, high, &mut frames);
+        assert!(frames.len() >= 3, "the whole stack: {frames:?}");
+        let rsp = context.Rsp as usize;
+        frames.clear();
+        unwind_into(context, low, rsp + 16, &mut frames);
+        assert_eq!(frames, [context.Rip]);
+        // Under its bottom: nothing but the first frame either.
+        frames.clear();
+        unwind_into(context, rsp + 8, high, &mut frames);
+        assert_eq!(frames, [context.Rip]);
+    }
+
+    /// A made-up image: a function at 0x100..0x200 whose prolog (8 bytes)
+    /// pushes rbp (at 1), allocates 64 bytes (at 6) and sets rbp 32 bytes
+    /// above the stack pointer (at 8); `more` are codes put before those
+    /// (the last ones done in the prolog come first), `chained` a second
+    /// entry's codes the first names.
+    fn made_up(more: &[u16], chained: Option<&[u16]>) -> Vec<u8> {
+        let mut image = vec![0u8; 0x100];
+        let entry = |image: &mut Vec<u8>, at: usize, info: u32| {
+            for (k, v) in [0x100u32, 0x200, info].into_iter().enumerate() {
+                image[at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        entry(&mut image, 0, 0x20);
+        let codes: Vec<u16> = more.iter().copied().chain([0x0308, 0x7206, 0x5001]).collect();
+        let flags = if chained.is_some() { 4 << 3 } else { 0 };
+        image[0x20..0x24].copy_from_slice(&[1 | flags, 8, codes.len() as u8, 5 | 2 << 4]);
+        for (k, c) in codes.iter().enumerate() {
+            image[0x24 + 2 * k..0x26 + 2 * k].copy_from_slice(&c.to_le_bytes());
+        }
+        if let Some(chained) = chained {
+            entry(&mut image, 0x24 + 2 * ((codes.len() + 1) & !1), 0x80);
+            image[0x80..0x84].copy_from_slice(&[1, 0, chained.len() as u8, 0]);
+            for (k, c) in chained.iter().enumerate() {
+                image[0x84 + 2 * k..0x86 + 2 * k].copy_from_slice(&c.to_le_bytes());
+            }
+        }
+        image
+    }
+
+    fn reach_in(image: &[u8], at: u64, rsp: u64, rbp: u64) -> Option<(u64, u64)> {
+        let base = image.as_ptr() as u64;
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        (context.Rip, context.Rsp, context.Rbp) = (base + at, rsp, rbp);
+        // SAFETY: the made-up entry at the image's start, its data inside.
+        unsafe { step_reach(&context, base, image.as_ptr().cast()) }
+    }
+
+    #[test]
+    fn a_frame_reaches_as_far_as_its_unwind_codes_say() {
+        let (rsp, rbp) = (0x1_0000u64, 0x1_0400u64);
+        // Past the prolog: from the stack pointer, and from rbp less 32
+        // (higher, the function took more stack since), 8 + 64 bytes and
+        // the return address.
+        let image = made_up(&[], None);
+        assert_eq!(reach_in(&image, 0x150, rsp, rbp), Some((rsp, rbp - 32 + 80)));
+        // In the prolog before rbp is set: rbp is the caller's, not read.
+        assert_eq!(reach_in(&image, 0x104, rsp, rbp), Some((rsp, rsp + 80)));
+        // A register saved 0x100 bytes up reaches past the frame.
+        let image = made_up(&[0x0400, 0x20], None);
+        assert_eq!(reach_in(&image, 0x150, rsp, rsp + 32), Some((rsp, rsp + 0x108)));
+        // A large allocation (32-bit size) and a chained entry's push and
+        // allocation are part of it.
+        let image = made_up(&[0x1100, 0x0000, 0x0001], Some(&[0x3000, 0x1200]));
+        assert_eq!(reach_in(&image, 0x150, rsp, rsp + 32), Some((rsp, rsp + 80 + 0x1_0000 + 8 + 16)));
+        // A machine frame then more codes, or a code not known: no bound.
+        let image = made_up(&[0x0a00], None);
+        assert_eq!(reach_in(&image, 0x150, rsp, rsp + 32), None);
+        let image = made_up(&[0x0700], None);
+        assert_eq!(reach_in(&image, 0x150, rsp, rsp + 32), None);
     }
 
     #[test]

@@ -46,7 +46,7 @@ settings `scripts\play.ps1` sets.
 |---|---|---|
 | Ray tracing off, walking (7,000-9,000 draws) | 50-55 ms (18-20 fps), 9 frames in 10 under 63 ms | 23-25 GB private in one run of 7 minutes with the settings of the evening of 2026-11-28 (25-27 GB that afternoon, 28-30 GB before) |
 | Ray tracing off, standing still | about 40 ms (25 fps) | the same |
-| Ray tracing on (`-RayTracing`) | about 88 ms (11 fps), not measured again since the changes below | the same |
+| Ray tracing on (`-RayTracing`), walking (9,000 draws) | about 77 ms (13 fps) in one run of 7 minutes on the night of 2026-11-28; it was 92 ms on the same route without that night's fix | 27 GB private at the start of that run, 31.8 GB at its end with 0.3 GB of commit left: at the edge of 32 GB |
 | Menus, loading screens | 33 ms (30 fps) | |
 
 It was 70-73 ms a frame (14 fps) on this PC with the settings of the fork it
@@ -86,6 +86,50 @@ Fixed here:
   standing still. There are hardly more frames for it (92 ms a frame in the
   mean where it was 95): with ray tracing the card sets the frame. Found on
   this fork by orelha.
+- **With ray tracing, structures were copied over one another (2026-11-28,
+  late night).** The title asks its structure builder how large a structure
+  is once packed, reads the answer before the builder's own store of it has
+  come, takes that much memory by a stale figure and copies the structure
+  over its neighbours: rays then walk what is not a structure. The size is
+  now answered at the call (`VICTORY_BVH_SIZE_ANSWER`, on; `0` is as before;
+  it acts only with the builder, so with `-RayTracing`), and structure views
+  the title places in its heap memory give shaders their address. Two runs of
+  the same route: 77 ms a frame with it and 92 without; in 600 frames no copy
+  landed on another where 687 had, with 173 MB written over; pages the rays
+  touched that held nothing 164 a frame where there were 1,037; fewer white
+  specks and the lighting indoors right, by eye. Each packed structure now
+  takes its unpacked size in the title's own pool. From VIctory-NVIDIA
+  (tharun-37, Kikoarl, Rafa7046 for the trace line that measures it).
+- **Faces: the pass that works out their expressions read its numbers wrong
+  (2026-11-28, late night).** That compute pass reads seven buffers of 16-bit
+  whole numbers through a descriptor table; the translation took them for
+  16-bit fractions (measured on this card by a test: 0x7e01 came back as
+  0xffff). It now has a second translation with whole-number views, used only
+  while the views bound to it have those formats
+  (`VICTORY_FORMULA_INTEGER`, on; `0` is as before). In two runs: faces wrong
+  at all distances with it off, better with it on; one man's skin and tattoos
+  were still wrong, so it is not all of the fault. From RAZDA4A-XEN.
+- **Nine faults in the shader translator (2026-11-28, late night),** each a
+  wrong translation that a card with waves 64 lanes wide takes too, each with
+  a test, none yet tied to something seen in the picture: `s_min` and `s_max`
+  set their flag to "the result is not zero" where the console sets the
+  comparison; byte and halfword loads through a constant buffer returned the
+  whole word; a lane read inside a whole-wave section of a value from before
+  it came out as each lane's own; a 16-bit result that is to be sign-extended
+  was zero-padded; half-float constants written into an instruction read as
+  zero in a section; a changed rounding mode was not followed for half-float
+  conversions; ray tests on instance nodes answered a miss where the hardware
+  answers all ones; a wait loop of ordered pixels ran to its cap in lanes not
+  running; and a translated shader another thread stored at the same moment
+  was taken for a failure. The translator's version is 5: the first start of
+  this build translates every shader again. From VIctory-NVIDIA (Melow-code,
+  ghptc, 73N1X, Gaussian, mint17, yumaste, Kikoarl, Manley.B).
+- **Smaller (2026-11-28, late night):** one lock where two were taken at
+  every refresh of a host copy (Nazzgy); a texture's fingerprint is dropped
+  with the memory it was taken of (mikey); and the sampling profiler
+  (`VICTORY_PROFILE`) no longer reads past the top of a paused thread's stack
+  while walking it (the fault was described by Wicked in the Whiplash corpus;
+  checked by tests, not by a profiled run).
 - **A save of the old layout could lose a part (2026-11-28, night).** When a
   save made by an older build was moved to the present layout and one of its
   files could not be read just then (another program held it), the rest was
@@ -179,11 +223,14 @@ What is known to be wrong:
 - **Without ray tracing, vehicles and some props in shade are near black.** The
   stand-in for the title's traced light does not reach their paint. With
   `-RayTracing` they are lit.
-- **With ray tracing, some of the structures the title's rays walk are wrong**
-  (about 150-200 stray pages a frame). Left alone that gives black rooms and
+- **With ray tracing, some of the structures the title's rays walk are still
+  wrong** (about 160 stray pages a frame; over 1,000 before the fix of the
+  night of 2026-11-28, see above). Left alone that gives black rooms and
   black patches on shaded walls; `-RayTracing` therefore keeps the traced light
   within a band of the stand-in's estimate (`VICTORY_AMBIENT_RT=0.7,1.5`), which
-  covers it and does not mend it. White specks show indoors.
+  covers it and does not mend it. Some white specks may still show indoors.
+  Letting the rays bring in more pages (`VICTORY_BVH_FAULTS_ALL=8192`) made
+  the lighting indoors much worse in one run: leave it.
 - ~~Some vehicles are wrong in full sun too: a body or a box painted black
   where it has a colour, and panels missing (doors, a hood).~~ **Fixed
   2026-11-28:** their paint programs read buffers bound a few hundred bytes
@@ -199,7 +246,8 @@ What is known to be wrong:
   (`VICTORY_VSYNC=1`) did not end it. Not explained.
 - **A few frames of 160 to 530 ms in every run of some minutes,** which the
   frame line's mean hides; the log's `frame times:` line now counts them.
-- Faces at a middle distance show green or wrong textures at times.
+- Faces show green or wrong textures at times: fewer since the fix of the
+  night of 2026-11-28 (see above), not none.
 - **Memory is tight on 32 GB:** 0.2 to 1.3 GB of commit is left in play, and a
   run ends when the system refuses more. Since 2026-11-28 `scripts\play.ps1`
   holds less on the card and in its own lists (see "Fixed here"): 24.6 GB of
@@ -275,6 +323,9 @@ is read.
 | `VICTORY_NO_VIGNETTE=1` | Without the dark corners of the title's last pass (its shader is translated again under a name of its own; the others are not). Not run on this PC |
 | `VICTORY_AMBIENT_REFLECT=<0 to 1>` | With `VICTORY_AMBIENT`: a cap on the stand-in light's reflections, against surfaces that shine where no light is (set and empty: the pull request's value; unset: off). Not run on this PC |
 | `VICTORY_XMA_REFILL=0` | Sound streams that ran dry are not refilled, as before 2026-11-28 |
+| `VICTORY_FORMULA_INTEGER=0` | The faces' formula pass without its whole-number translation, as before the night of 2026-11-28 (the log says once which of the two runs) |
+| `VICTORY_BVH_SIZE_ANSWER=0` | With `-RayTracing`: a structure's packed size is not answered at the builder's call, as before the night of 2026-11-28 (`VICTORY_BVH_TRACE=1` writes a count of copies that landed on others every 600 frames) |
+| `VICTORY_QUAD_GUARD=1` | Off. Pixel programs that read a neighbouring pixel inside a branch take their own value where the neighbour is not running, in place of a stale one. Its price: such pixels at an edge take the sharpest level of their texture. The pixel shaders are translated once more under a name of their own. One run, with its pipelines still being made: not judged |
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 
 ## How to run it
@@ -525,7 +576,16 @@ here.
   VIctory-NVIDIA again (2026-11-28): the fix that lets small texture blocks
   run, the sweep of unmapped texture copies, rays that miss unbuilt structures,
   two translator fixes, the ocean's read-back, and the counts that showed what
-  small textures cost.
+  small textures cost. And from VIctory-NVIDIA on the night of 2026-11-28, by
+  the authors of its commits: **tharun-37** (a structure's size answered at
+  the builder's call), **Kikoarl** (structure views' addresses, the instance
+  nodes' answer), **Rafa7046** (the trace summary), **Melow-code**, **ghptc**,
+  **73N1X**, **Gaussian**, **mint17**, **yumaste**, **Manley.B**,
+  **trustno1-coder** and **Pedro Castro** (the translator fixes and the quad
+  guard), **Nazzgy** and **mikey** (the refresh's lock, the fingerprints).
+- **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**:
+  the whole-number translation of the faces' formula pass (its commit names
+  a pull request 12 of that project as the source).
 - **hashcat**: AMD FidelityFX frame generation on the host's upscaled frames
   (`-FrameGen`), got working on this project by porting **SlaktarnVI**'s
   implementation of frame generation.
@@ -533,7 +593,7 @@ here.
   **mcpeace** and **orelha** for the lists' command memory and, orelha, the
   wait with ray tracing, measured on this fork; **skygabe**, **FBF** and
   **Chief Broseph** for the save that lost a part and the `clzero` on guarded
-  pages.
+  pages; **Wicked** for the profiler's walk past a stack's top.
 - **ral-gamer**: the title's physical memory in sections, and the trace of the
   Windows worker that showed why it is needed.
 - **[skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack)**:

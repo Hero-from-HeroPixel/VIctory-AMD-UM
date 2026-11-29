@@ -407,6 +407,99 @@ impl Stage {
     }
 }
 
+/// The title's `CS_FormulaOperation` (the face animation's formula pass): its
+/// seven typed views, in the table of root parameter 0, hold 16-bit unsigned
+/// integers, which its 16-bit loads and stores move. The plain translation
+/// knows the format only of the views a program picks from the heap, so it
+/// takes these for halves, and a float view turns the integers that are NaNs
+/// as halves into others (faces at a middle distance green or wrong).
+pub(crate) const FORMULA_HASH: &str = "0aa7934094794dbf";
+
+/// [`FORMULA_HASH`]'s views of 16-bit unsigned integers: each view's place
+/// in its table and its channels (4: R16G16B16A16_UINT, 1: R16_UINT).
+pub(crate) static FORMULA_TABLE: [victory_shader::emit::TableUint16; 7] = {
+    const fn view(offset_dwords: u32, components: u8) -> victory_shader::emit::TableUint16 {
+        victory_shader::emit::TableUint16 {
+            slot: 0,
+            offset_dwords,
+            components,
+        }
+    }
+    [view(0, 4), view(8, 4), view(16, 4), view(24, 1), view(32, 4), view(40, 1), view(48, 1)]
+};
+
+/// Whether the formula pass ([`FORMULA_HASH`]) gets its second pipeline,
+/// translated for its views of 16-bit unsigned integers, which runs where
+/// exactly such views are bound ([`formula_views_fit`]); on unless
+/// `VICTORY_FORMULA_INTEGER=0` (the plain pipeline only, as before).
+pub(crate) fn formula_integer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FORMULA_INTEGER").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("VICTORY_FORMULA_INTEGER=0: the face formula pass reads its 16-bit integer views as halves");
+        }
+        on
+    })
+}
+
+/// Whether every view of [`FORMULA_TABLE`] is bound with the format it names:
+/// `view` gives the view at a root parameter's table and dword in it. Any
+/// other view, or none, and the plain pipeline runs.
+pub(crate) fn formula_views_fit(view: impl Fn(u8, u32) -> Option<crate::descriptor::View>) -> bool {
+    FORMULA_TABLE.iter().all(|b| {
+        view(b.slot, b.offset_dwords)
+            .as_ref()
+            .and_then(crate::descriptor::host::uint16_components)
+            == Some(b.components)
+    })
+}
+
+/// The second pipeline of [`FORMULA_HASH`] ([`formula_integer`]), with root
+/// signature `root`: `None` (logged) if its translation does not come out,
+/// does not fit the root signature, or the host refuses it.
+fn formula_pipeline(
+    cs: &Shader,
+    make: impl Fn(D3D12_SHADER_BYTECODE) -> windows::core::Result<ID3D12PipelineState>,
+) -> Option<ID3D12PipelineState> {
+    let plain = &cs.translated()?.host;
+    let container = cs.bytes()?;
+    let integer = match crate::shader_cache::host_shader_table_uint16(&container, &FORMULA_TABLE) {
+        Ok(shader) => shader,
+        Err(error) => {
+            tracing::warn!(%error, hash = cs.hash, "the formula pass's integer form does not translate");
+            return None;
+        }
+    };
+    // The same bindings, or the root signature made for the plain one is
+    // not the one it needs.
+    if plain.user_data != integer.user_data
+        || plain.root_cbvs != integer.root_cbvs
+        || plain.root_srvs != integer.root_srvs
+        || plain.root_uavs != integer.root_uavs
+        || plain.root_indexed_views != integer.root_indexed_views
+        || plain.static_samplers != integer.static_samplers
+        || plain.written != integer.written
+    {
+        tracing::warn!(hash = cs.hash, "the formula pass's integer form binds otherwise: not used");
+        return None;
+    }
+    let code = D3D12_SHADER_BYTECODE {
+        pShaderBytecode: integer.dxil.as_ptr().cast(),
+        BytecodeLength: integer.dxil.len(),
+    };
+    match make(code) {
+        Ok(pso) => {
+            tracing::info!(hash = cs.hash, "the formula pass has its integer pipeline");
+            Some(pso)
+        }
+        Err(error) => {
+            tracing::warn!(%error, hash = cs.hash, "host refused the formula pass's integer pipeline");
+            None
+        }
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -417,6 +510,9 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// The formula pass's second pipeline ([`formula_pipeline`]), under the
+    /// same root signature; `None` for every other pipeline.
+    pub(crate) formula: Option<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -654,21 +750,24 @@ impl HostPipeline {
                 BytecodeLength: d.len(),
             })
         };
-        if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
+        if let Some(cs) = compute {
+            let make = |code: D3D12_SHADER_BYTECODE| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: code,
+                    ..Default::default()
+                };
+                let name = super::library::name("compute", &root_blob, &[&code_bytes(&code)], "");
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            let made = make(code(0));
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -677,6 +776,9 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let formula = (cs.hash == FORMULA_HASH && formula_integer())
+                .then(|| formula_pipeline(cs, make))
+                .flatten();
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
@@ -684,6 +786,7 @@ impl HostPipeline {
                 over: false,
                 mesh: false,
                 pso,
+                formula,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -739,6 +842,7 @@ impl HostPipeline {
                 over: false,
                 mesh: true,
                 pso,
+                formula: None,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -863,6 +967,7 @@ impl HostPipeline {
             },
             mesh: false,
             pso,
+            formula: None,
             root,
             stages: bound,
             name: format!("{shaders:?}"),
@@ -1624,5 +1729,56 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// The formula pass's integer pipeline is chosen only where every one of
+    /// its views is bound as a buffer view of the 16-bit unsigned format it
+    /// was translated for; any other format, layout or a missing view keeps
+    /// the plain one.
+    #[test]
+    fn the_formula_pipeline_is_chosen_for_its_integer_views_only() {
+        use crate::descriptor::View;
+        const BUFFER: u32 = 1;
+        const RAW: u32 = 1;
+        // UAV descriptions: format, dimension, first element, count, stride,
+        // counter offset, flags.
+        let uav = |format: u32, flags: u32| View::Unordered(0, 0, Some([format, BUFFER, 0, 0, 64, 0, 0, 0, flags, 0]));
+        // SRV descriptions: format, dimension, mapping, first element, count, stride, flags.
+        let srv = |format: u32| View::Shader(0, Some([format, BUFFER, 0x1688, 0, 0, 64, 0, 0, 0, 0]));
+        let fitting = |slot: u8, dword: u32| {
+            let b = FORMULA_TABLE.iter().find(|b| (b.slot, b.offset_dwords) == (slot, dword))?;
+            Some(uav(if b.components == 4 { 12 } else { 57 }, 0))
+        };
+        assert!(formula_views_fit(fitting));
+        // The same formats as views to read.
+        assert!(formula_views_fit(|slot, dword| {
+            let b = FORMULA_TABLE.iter().find(|b| (b.slot, b.offset_dwords) == (slot, dword))?;
+            Some(srv(if b.components == 4 { 12 } else { 57 }))
+        }));
+        // One view of another format (any of them), or none, or a raw one: plain.
+        let wrong = [
+            10, // R16G16B16A16_FLOAT
+            11, // R16G16B16A16_UNORM
+            14, // R16G16B16A16_SINT
+            54, // R16_FLOAT
+            56, // R16_UNORM
+            59, // R16_SINT
+            42, // R32_UINT
+        ];
+        for b in &FORMULA_TABLE {
+            let at = (b.slot, b.offset_dwords);
+            for &format in &wrong {
+                assert!(
+                    !formula_views_fit(|slot, dword| if (slot, dword) == at { Some(uav(format, 0)) } else { fitting(slot, dword) }),
+                    "format {format} at {at:?}"
+                );
+            }
+            // Four channels where one is wanted and the other way round.
+            let swapped = if b.components == 4 { 57 } else { 12 };
+            assert!(!formula_views_fit(|slot, dword| if (slot, dword) == at { Some(uav(swapped, 0)) } else { fitting(slot, dword) }));
+            assert!(!formula_views_fit(|slot, dword| if (slot, dword) == at { None } else { fitting(slot, dword) }));
+            assert!(!formula_views_fit(|slot, dword| if (slot, dword) == at { Some(uav(39, RAW)) } else { fitting(slot, dword) }));
+        }
+        assert!(!formula_views_fit(|_, _| None));
     }
 }

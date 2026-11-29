@@ -2009,6 +2009,33 @@ impl State {
         }
     }
 
+    /// Whether the compute views the formula pass's second pipeline was
+    /// translated for are bound with their formats
+    /// (`crate::pipeline::host::formula_views_fit`). The first time they are
+    /// not, says what is bound there instead.
+    fn formula_views_bound(&self) -> bool {
+        let view = |slot: u8, dword: u32| match self.roots_ref(true).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
+            _ => None,
+        };
+        let fit = crate::pipeline::host::formula_views_fit(view);
+        if !fit {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                let found: Vec<_> = crate::pipeline::host::FORMULA_TABLE
+                    .iter()
+                    .map(|b| view(b.slot, b.offset_dwords).as_ref().and_then(crate::descriptor::host::uint16_components))
+                    .collect();
+                tracing::info!(
+                    hash = crate::pipeline::host::FORMULA_HASH,
+                    ?found,
+                    "the face formula pass runs its plain pipeline: its views are not the 16-bit integer ones it was made for"
+                );
+            });
+        }
+        fit
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
@@ -2197,14 +2224,29 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
         }
+        // The formula pass's second pipeline, only where the views it was
+        // translated for are bound with their formats; else the plain one.
+        let pso = match &p.formula {
+            Some(formula) if compute && self.formula_views_bound() => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        hash = crate::pipeline::host::FORMULA_HASH,
+                        "the face formula pass runs its integer pipeline (VICTORY_FORMULA_INTEGER=0: not)"
+                    );
+                });
+                formula
+            }
+            _ => &p.pso,
+        };
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, &p.root);
         }
         ZERO_READ.set(false);
         for stage in &p.stages {

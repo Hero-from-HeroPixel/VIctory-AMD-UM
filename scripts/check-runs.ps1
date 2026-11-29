@@ -35,6 +35,13 @@ $specific = @{
     portrt    = @{ Must = @('renderer port RT'); Show = @('renderer port RT', 'waited for flights, per frame') }
     samplers  = @{ Show = @('pipelines: ') }
     pipewait  = @{ Must = @('host pipeline wait budget per frame millis=50'); Show = @('host pipeline wait budget per frame') }
+    fixes     = @{ Must = @('the formula pass has its integer pipeline'); Not = @('shader does not translate'); Show = @('the formula pass has its integer pipeline', 'the face formula pass runs its', 'pipelines: ') }
+    faces0    = @{ Not = @('the face formula pass runs its integer pipeline', 'shader does not translate'); Show = @('pipelines: ') }
+    quadguard = @{ Must = @('VICTORY_QUAD_GUARD=1: quad reads'); Not = @('shader does not translate'); Show = @('VICTORY_QUAD_GUARD=1: quad reads', 'pipelines: ') }
+    awake     = @{ Must = @('the card is kept awake, by turns'); Show = @('the card is kept awake, by turns') }
+    rtanswer  = @{ Must = @('bvh trace summary'); Not = @('shader does not translate'); Show = @('bvh trace summary', 'pages that had no copy', 'faults in all', 'waited for flights, per frame') }
+    rtanswer0 = @{ Must = @('bvh trace summary'); Show = @('bvh trace summary', 'pages that had no copy', 'faults in all', 'waited for flights, per frame') }
+    rtfaults  = @{ Must = @('bvh trace summary'); Show = @('bvh trace summary', 'pages that had no copy', 'faults in all', 'waited for flights, per frame') }
 }
 # In no run.
 $never = @(

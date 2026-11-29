@@ -182,6 +182,15 @@ fn build() -> [u8; 32] {
             tracing::info!("VICTORY_BVH_MISS=1: ray-tracing node tests miss every node");
             bytes.extend_from_slice(b"VICTORY_BVH_MISS=1\0");
         }
+        // Quad reads in divergent pixel code guarded by a ballot
+        // (`VICTORY_QUAD_GUARD=1`, off by default): only while on, so that
+        // the translations cached without it keep their key.
+        if victory_shader::emit::quad_guard() {
+            tracing::info!(
+                "VICTORY_QUAD_GUARD=1: quad reads in divergent pixel code take the lane's own value where the lane they read is not running"
+            );
+            bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -278,6 +287,34 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<(HostShader, O
             cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
         }
         None => translate(container).map(|s| (s, None)),
+    }
+}
+
+/// [`host_shader`] for a program whose typed table views `bindings` hold
+/// 16-bit unsigned integers (`victory_shader::emit::translate_table_uint16`,
+/// `crate::pipeline::host::FORMULA_TABLE`): cached under a key of its own
+/// ([`build`], a mark and the views), so the plain translation's entry of the
+/// same container stays as it is.
+#[cfg(windows)]
+pub(crate) fn host_shader_table_uint16(
+    container: &[u8],
+    bindings: &'static [victory_shader::emit::TableUint16],
+) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_table_uint16(c, bindings).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => {
+            let mut key = blake3::Hasher::new();
+            key.update(&build());
+            key.update(b"table uint16 views 1");
+            for b in bindings {
+                key.update(&[b.slot, b.components]);
+                key.update(&b.offset_dwords.to_le_bytes());
+            }
+            cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
+                .map(|(s, _)| s)
+        }
+        None => translate(container),
     }
 }
 
@@ -790,7 +827,8 @@ mod tests {
             .env(CHILD, "1")
             .env_remove("VICTORY_BVH_NO_HIT")
             .env_remove("VICTORY_BVH_MISS")
-            .env_remove("VICTORY_BVH_BUILDER");
+            .env_remove("VICTORY_BVH_BUILDER")
+            .env_remove("VICTORY_QUAD_GUARD");
             for &(name, value) in vars {
                 cmd.env(name, value);
             }
@@ -818,5 +856,10 @@ mod tests {
         let miss_on = key(&[(miss, "1")]);
         assert_ne!(default_key, miss_on, "VICTORY_BVH_MISS=1 must use a key of its own");
         assert_ne!(no_hit_on, miss_on, "the two give different translations");
+        // The quad guard the same way: off by default, a key of its own when on.
+        let guard = "VICTORY_QUAD_GUARD";
+        assert_eq!(default_key, key(&[(guard, "0")]), "default is off and matches VICTORY_QUAD_GUARD=0");
+        let guard_on = key(&[(guard, "1")]);
+        assert_ne!(default_key, guard_on, "VICTORY_QUAD_GUARD=1 must use a key of its own");
     }
 }

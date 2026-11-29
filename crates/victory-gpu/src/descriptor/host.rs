@@ -1409,11 +1409,17 @@ impl TextureQueue {
 
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
+    /// A whole-texture fingerprint noted by [`TextureQueue::recheck`] is
+    /// let go: the memory it was taken of went, or is there only in part,
+    /// and a print of the old bytes that matched again when they came back
+    /// would leave the slot without an upload.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
             w.away = crate::host::now_ms();
+            w.checked = (0, 0, 0, 0, 0);
+            self.live.remove(&index);
         }
     }
 
@@ -1449,10 +1455,14 @@ impl TextureQueue {
     }
 
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
-    /// not all of it: looked at again from frame `due`.
+    /// not all of it: looked at again from frame `due`. A whole-texture
+    /// fingerprint of an earlier upload does not describe this one and is
+    /// let go.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            w.checked = (0, 0, 0, 0, 0);
+            self.live.remove(&index);
         }
     }
 
@@ -1727,6 +1737,17 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
             (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
         }
     })
+}
+
+/// The channels of a typed buffer view of 16-bit unsigned integers (4:
+/// R16G16B16A16_UINT, 1: R16_UINT), read or unordered; `None` for any other
+/// view (`crate::pipeline::host::formula_views_fit`).
+pub(crate) fn uint16_components(view: &View) -> Option<u8> {
+    match view_elements(view) {
+        Some((0, false, 12)) => Some(4),
+        Some((0, false, 57)) => Some(1),
+        _ => None,
+    }
 }
 
 /// Whether a buffer view that begins `offset` bytes into its host copy begins
@@ -4253,16 +4274,26 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 
 /// The address a shader finds in a descriptor of title memory: where a
 /// buffer view starts, or the ray-tracing structure of a structure's view
-/// (no resource: the view's description holds the address, and the shader
-/// walks the structure from there itself).
+/// (no resource: the view's description holds the address in words 4-5,
+/// and the shader walks the structure from there itself). A structure view
+/// the title wrote into its own heap memory holds it in the same words; it
+/// has no buffer either, so read as a buffer it would give no address or
+/// the placed base, and a walker would start from there. A structure at 0
+/// is none.
 pub(crate) fn view_address(view: &View) -> Option<u64> {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-    match view {
-        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
-            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
-        }
-        _ => buffer_range(view).map(|range| range.0),
+    let words = match view {
+        View::Shader(_, Some(desc)) => Some(&desc[..]),
+        View::Placed(false, _, desc) => Some(&desc[..10]),
+        _ => None,
+    };
+    if let Some(w) = words
+        && w[1] == STRUCTURE
+    {
+        let at = u64::from(w[4]) | u64::from(w[5]) << 32;
+        return (at != 0).then_some(at);
     }
+    buffer_range(view).map(|range| range.0)
 }
 
 /// Enters the title address of `view` (0 for none, or a view that is no
@@ -6174,6 +6205,43 @@ mod tests {
         assert_eq!(table[counts..].iter().filter(|&&w| w != 0xdead_beef).count(), 0, "the counts untouched");
     }
 
+    /// A structure view gives the structure's location (words 4-5) as its
+    /// address whether it was made by the host's call or placed by the
+    /// title in its heap memory, and none at location 0, which enters 0.
+    #[test]
+    fn structure_views_report_their_location_as_view_address() {
+        use victory_shader::emit::{SLOT_STRIDES_BYTES, VIEW_ADDRESSES};
+        const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let location = 0x0000_0007_8000_1200u64;
+        let mut srv = [0u32; 10];
+        srv[1] = STRUCTURE;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), None);
+        srv[4] = location as u32;
+        srv[5] = (location >> 32) as u32;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), Some(location));
+
+        let mut placed = [0u32; 16];
+        placed[1] = STRUCTURE;
+        let zero = View::Placed(false, [0; 14], placed);
+        assert_eq!(view_address(&zero), None);
+        placed[4] = location as u32;
+        placed[5] = (location >> 32) as u32;
+        // Even with a buffer resource word and a base in words 10-11, the
+        // structure's location wins.
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        placed[10] = 0x5000;
+        let view = View::Placed(false, resource, placed);
+        assert_eq!(view_address(&view), Some(location));
+
+        let mut table = vec![0xdead_beefu32; SLOT_STRIDES_BYTES as usize / 4];
+        let data = table.as_mut_ptr() as usize;
+        write_view_address(data, 3, Some(&view));
+        write_view_address(data, 4, Some(&zero));
+        let at = VIEW_ADDRESSES as usize / 4;
+        assert_eq!(table[at + 6..at + 10], [location as u32, (location >> 32) as u32, 0, 0]);
+    }
+
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not.
     #[test]
@@ -6497,6 +6565,34 @@ mod tests {
         q.written(7, 4, 4, false);
         q.recheck(7, q.due(4, 10)[0].1, 5, (0x1000, 0x2000), 6, 0, 4, false);
         assert_eq!(q.checked(7).map(|c| c.5), Some(false));
+    }
+
+    /// A whole-texture fingerprint is let go when the slot's memory turns
+    /// out gone (`later`) or the slot is uploaded only in part (`partly`):
+    /// neither describes the bytes the print was taken of.
+    #[test]
+    fn whole_texture_prints_go_when_the_memory_does() {
+        let mut q = TextureQueue::default();
+        q.written(20, 1, 0, false);
+        let w20 = q.due(1, 10)[0].1;
+        q.recheck(20, w20, 2, (0x2000, 1024), 99, 0, 1, true);
+        assert!(q.checked(20).is_some());
+        q.later(20, w20, 2, 4);
+        assert_eq!(q.checked(20), None);
+        assert!(q.live.is_empty(), "nor live");
+        // Looked at again and uploaded whole: a new print is kept.
+        q.recheck(20, w20, 5, (0x2000, 1024), 100, 0, 4, false);
+        assert_eq!(q.checked(20).map(|c| c.2), Some(100));
+        // Then uploaded with part of its memory there.
+        q.partly(20, w20, 6, 512);
+        assert_eq!(q.checked(20), None);
+        assert_eq!(q.mapped(20), 512);
+        // What the pass says of an older write changes nothing.
+        q.recheck(20, w20, 7, (0x2000, 1024), 101, 0, 6, false);
+        q.written(20, 7, 0, false);
+        q.later(20, w20, 7, 4);
+        q.partly(20, w20, 7, 1);
+        assert_eq!(q.checked(20), None, "a new write has no print");
     }
 
     /// The queue of textures picked by index serves the slots looked at

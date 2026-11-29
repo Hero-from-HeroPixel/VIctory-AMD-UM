@@ -335,6 +335,29 @@ pub(crate) fn bvh_miss_for(
     miss.is_some_and(|v| v == "1") && builder.is_none_or(|v| v != "1")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`quad_guard`] for the tests of one thread.
+    pub(super) static QUAD_GUARD_FOR_TESTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a pixel program's quad read in a block not every lane runs takes
+/// the lane's own value where the lane it reads is not running there
+/// (`lower.rs` `quad_read_guarded`; `VICTORY_QUAD_GUARD=1`, off by default:
+/// helper lanes are not in the host's ballot, so pixels at a primitive's edge
+/// inside such code lose their derivatives and take the sharpest mip). Part
+/// of the translation: the shader cache keys on it while it is on
+/// (VIctory-NVIDIA c4cc545, 42aa872).
+pub fn quad_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = QUAD_GUARD_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -693,6 +716,64 @@ pub fn translate_no_vignette(container: &[u8]) -> Result<HostShader, ShaderError
 /// [`translate_quad_masked`] combined with [`translate_no_vignette`].
 pub fn translate_quad_masked_no_vignette(container: &[u8]) -> Result<HostShader, ShaderError> {
     with_no_vignette(|| translate_quad_masked(container))
+}
+
+/// A typed buffer view of a descriptor table that holds 16-bit unsigned
+/// integers: the view of root parameter `slot` at `offset_dwords` into its
+/// table, with `components` channels (4: R16G16B16A16_UINT, 1: R16_UINT).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableUint16 {
+    pub slot: u8,
+    pub offset_dwords: u32,
+    pub components: u8,
+}
+
+thread_local! {
+    /// The views [`translate_table_uint16`] translates for (none: every
+    /// typed view of a table is read and written as a float one).
+    static TABLE_UINT16: std::cell::Cell<&'static [TableUint16]> = const { std::cell::Cell::new(&[]) };
+}
+
+/// [`translate`] for a program whose typed table views `bindings` hold
+/// 16-bit unsigned integers: its 16-bit (`d16`) loads and stores through
+/// them read and write the integers as they are, through integer views,
+/// where the plain translation takes them for halves. A translation that
+/// does not check what is bound only knows the formats of the views a
+/// program picks from the heap (`lower.rs` `integer_view`), so this form is
+/// right only for the formats it was made for: the host keys it apart from
+/// the plain one and runs it only while views of exactly those formats are
+/// bound.
+pub fn translate_table_uint16(
+    container: &[u8],
+    bindings: &'static [TableUint16],
+) -> Result<HostShader, ShaderError> {
+    with_table_uint16(bindings, || translate(container))
+}
+
+/// Runs `run` with [`TABLE_UINT16`] set to `bindings`, put back afterwards
+/// (even if `run` panics).
+pub(crate) fn with_table_uint16<T>(bindings: &'static [TableUint16], run: impl FnOnce() -> T) -> T {
+    struct Restore(&'static [TableUint16]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TABLE_UINT16.set(self.0);
+        }
+    }
+    let _restore = Restore(TABLE_UINT16.replace(bindings));
+    run()
+}
+
+/// The channels of `resource` if it is one of the table views of
+/// [`translate_table_uint16`]'s bindings (none outside that translation).
+pub(crate) fn table_uint16_components(resource: &crate::native::UsedResource) -> Option<u32> {
+    if resource.root != RootType::Table {
+        return None;
+    }
+    TABLE_UINT16
+        .get()
+        .iter()
+        .find(|b| b.slot == resource.slot && b.offset_dwords == resource.table_offset_dwords)
+        .map(|b| u32::from(b.components))
 }
 
 fn translate_all(container: &[u8]) -> Result<HostShader, ShaderError> {

@@ -245,6 +245,107 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     host
 }
 
+/// Says, at info level, that the title writes, creates, renames or deletes
+/// `path` on one of its own drives (game settings, saves of its own,
+/// temporary files), so a run's log shows when the title saves. Only the
+/// drive letter and the title's own path on it are said, never the host
+/// folder behind it. At most 2000 lines a run; `VICTORY_SAVE_LOG=0` leaves
+/// them out. Paths that are not on a virtual drive are not said.
+fn note_write(op: &'static str, path: &str, ok: bool) {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SAVE_LOG").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut chars = rest.chars();
+    let (Some(drive), Some(':')) = (chars.next(), chars.next()) else {
+        return;
+    };
+    let n = LINES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 2000 {
+        if n == 2001 {
+            tracing::info!("title file writes: 2000 said, no more this run");
+        }
+        return;
+    }
+    let file = chars.as_str().trim_start_matches(['\\', '/']).replace('\\', "/");
+    tracing::info!(n, op, drive = %drive.to_ascii_uppercase(), file, ok, "title file write on its own drive");
+}
+
+/// The title's wide path as text (empty for null).
+fn title_text(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    }
+}
+
+/// The title's narrow path as text (empty for null).
+fn title_text_narrow(path: *const c_char) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned()
+}
+
+/// Whether a `CreateFile` call may change the file: write or delete access,
+/// or a disposition that creates or empties it.
+fn create_writes(access: u32, disposition: u32) -> bool {
+    const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 0x0001_0000 | 0x2 | 0x4;
+    access & WRITE_ACCESS != 0 || matches!(disposition, 1 | 2 | 5)
+}
+
+/// Whether a CRT mode string (`"wb"`, `"r+"`, `"a"`) may change the file.
+fn mode_writes(mode: impl IntoIterator<Item = u16>) -> bool {
+    mode.into_iter()
+        .take_while(|&c| c != 0 && c != u16::from(b','))
+        .any(|c| b"wa+".map(u16::from).contains(&c))
+}
+
+/// A wide CRT mode string as units (empty for null).
+fn mode_units(mode: *const u16) -> Vec<u16> {
+    if mode.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: a NUL-terminated mode string.
+    unsafe {
+        let len = (0..).take_while(|&i| *mode.add(i) != 0).count();
+        std::slice::from_raw_parts(mode, len).to_vec()
+    }
+}
+
+/// `_open` flags that may change the file: `_O_WRONLY`, `_O_RDWR`,
+/// `_O_APPEND`, `_O_CREAT`, `_O_TRUNC`.
+fn open_writes(flags: i32) -> bool {
+    flags & (0x1 | 0x2 | 0x8 | 0x100 | 0x200) != 0
+}
+
+/// `ios_base::openmode` bits that may change the file: `out`, `app`, `trunc`.
+fn fiopen_writes(mode: i32) -> bool {
+    mode & (0x2 | 0x8 | 0x10) != 0
+}
+
+const INVALID_HANDLE: Handle = -1isize as Handle;
+
+/// Runs `f` (a log line) without changing the thread's last error, which
+/// the title may ask for after the call.
+fn keep_error(f: impl FnOnce()) {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: plain calls.
+    let error = unsafe { GetLastError() };
+    f();
+    // SAFETY: as above.
+    unsafe { SetLastError(error) };
+}
+
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
 fn widen(mode: *const c_char) -> Vec<u16> {
     if mode.is_null() {
@@ -270,7 +371,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let h = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -278,7 +379,11 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    if p.1.is_some() && create_writes(access, disposition) {
+        keep_error(|| note_write("CreateFileW", &title_text(path), h != INVALID_HANDLE));
+    }
+    h
 }
 
 pub extern "system" fn CreateFileA(
@@ -292,7 +397,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let h = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
                 share,
@@ -300,7 +405,11 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            if create_writes(access, disposition) {
+                keep_error(|| note_write("CreateFileA", &title_text_narrow(path), h != INVALID_HANDLE));
+            }
+            h
         }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -325,19 +434,25 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let h = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    if p.1.is_some() && create_writes(access, disposition) {
+        keep_error(|| note_write("CreateFile2", &title_text(path), h != INVALID_HANDLE));
+    }
+    h
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr())
+            let r = host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr());
+            keep_error(|| note_write("DeleteFileA", &title_text_narrow(path), r != 0));
+            r
         }
         None => {
             host!("kernel32.dll", "DeleteFileA": extern "system" fn(*const c_char) -> i32)(path)
@@ -347,12 +462,20 @@ pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
 
 pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
+    let r = host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr());
+    if p.1.is_some() {
+        keep_error(|| note_write("DeleteFileW", &title_text(path), r != 0));
+    }
+    r
 }
 
 pub extern "system" fn RemoveDirectoryW(path: *const u16) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr())
+    let r = host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr());
+    if p.1.is_some() {
+        keep_error(|| note_write("RemoveDirectoryW", &title_text(path), r != 0));
+    }
+    r
 }
 
 pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32 {
@@ -380,10 +503,14 @@ pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
 
 pub extern "system" fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32)(
+    let r = host!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32)(
         p.ptr(),
         security,
-    )
+    );
+    if p.1.is_some() {
+        keep_error(|| note_write("CreateDirectoryW", &title_text(path), r != 0));
+    }
+    r
 }
 
 pub extern "system" fn GetFileAttributesExW(
@@ -473,12 +600,20 @@ pub extern "system" fn FindFirstFileExW(
 }
 
 pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
+    let (title_from, title_to) = (from, to);
     let (from, to) = (wide(from), wide(to));
-    host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
+    let r = host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
         from.ptr(),
         to.ptr(),
         flags,
-    )
+    );
+    if from.1.is_some() || to.1.is_some() {
+        keep_error(|| {
+            note_write("MoveFileExW from", &title_text(title_from), r != 0);
+            note_write("MoveFileExW to", &title_text(title_to), r != 0);
+        });
+    }
+    r
 }
 
 pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
@@ -500,25 +635,37 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
+    let f = host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode);
+    if p.1.is_some() && mode_writes(mode_units(mode)) {
+        keep_error(|| note_write("_wfopen", &title_text(path), !f.is_null()));
+    }
+    f
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+    let r = host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
         out,
         p.ptr(),
         mode,
-    )
+    );
+    if p.1.is_some() && mode_writes(mode_units(mode)) {
+        keep_error(|| note_write("_wfopen_s", &title_text(path), r == 0));
+    }
+    r
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
+    let f = host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
         p.ptr(),
         mode,
         share,
-    )
+    );
+    if p.1.is_some() && mode_writes(mode_units(mode)) {
+        keep_error(|| note_write("_wfsopen", &title_text(path), !f.is_null()));
+    }
+    f
 }
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
@@ -588,10 +735,17 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
-            p.as_ptr(),
-            widen(mode).as_ptr(),
-        ),
+        Some(p) => {
+            let wide_mode = widen(mode);
+            let f = host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
+                p.as_ptr(),
+                wide_mode.as_ptr(),
+            );
+            if mode_writes(wide_mode) {
+                keep_error(|| note_write("fopen", &title_text_narrow(path), !f.is_null()));
+            }
+            f
+        }
         None => {
             host!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File)(
                 path, mode,
@@ -603,11 +757,16 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
     match narrow(path) {
         Some(p) => {
-            host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+            let wide_mode = widen(mode);
+            let r = host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
                 out,
                 p.as_ptr(),
-                widen(mode).as_ptr(),
-            )
+                wide_mode.as_ptr(),
+            );
+            if mode_writes(wide_mode) {
+                keep_error(|| note_write("fopen_s", &title_text_narrow(path), r == 0));
+            }
+            r
         }
         None => {
             host!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32)(
@@ -621,11 +780,17 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-            p.as_ptr(),
-            flags,
-            mode,
-        ),
+        Some(p) => {
+            let fd = host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+                p.as_ptr(),
+                flags,
+                mode,
+            );
+            if open_writes(flags) {
+                keep_error(|| note_write("_open", &title_text_narrow(path), fd >= 0));
+            }
+            fd
+        }
         None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
             path, flags, mode,
         ),
@@ -635,11 +800,15 @@ pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+    let fd = host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
         p.ptr(),
         flags,
         mode,
-    )
+    );
+    if p.1.is_some() && open_writes(flags) {
+        keep_error(|| note_write("_wopen", &title_text(path), fd >= 0));
+    }
+    fd
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
@@ -665,7 +834,11 @@ pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
 
 pub extern "C" fn remove(path: *const c_char) -> i32 {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr()),
+        Some(p) => {
+            let r = host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr());
+            keep_error(|| note_write("remove", &title_text_narrow(path), r == 0));
+            r
+        }
         None => host!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32)(path),
     }
 }
@@ -691,22 +864,30 @@ const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
 /// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
     let p = wide(path);
-    host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+    let f = host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
         p.ptr(),
         mode,
         protection,
-    )
+    );
+    if p.1.is_some() && fiopen_writes(mode) {
+        keep_error(|| note_write("_Fiopen", &title_text(path), !f.is_null()));
+    }
+    f
 }
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
     match narrow(path) {
         Some(p) => {
-            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+            let f = host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
                 p.as_ptr(),
                 mode,
                 protection,
-            )
+            );
+            if fiopen_writes(mode) {
+                keep_error(|| note_write("_Fiopen", &title_text_narrow(path), !f.is_null()));
+            }
+            f
         }
         None => {
             host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z": extern "C" fn(*const c_char, i32, i32) -> File)(
@@ -831,6 +1012,23 @@ mod tests {
 
     fn text(v: &[u16]) -> String {
         String::from_utf16_lossy(&v[..v.len() - 1])
+    }
+
+    #[test]
+    fn writes_are_told_from_reads() {
+        let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(mode_writes(units("wb")));
+        assert!(mode_writes(units("r+b")));
+        assert!(mode_writes(units("a, ccs=UTF-8")));
+        assert!(!mode_writes(units("rb")));
+        assert!(!mode_writes(units("r, ccs=UTF-8")), "the encoding part is not the mode");
+        assert!(create_writes(0x4000_0000, 3), "GENERIC_WRITE");
+        assert!(create_writes(0x8000_0000, 2), "CREATE_ALWAYS");
+        assert!(!create_writes(0x8000_0000, 3), "read, OPEN_EXISTING");
+        assert!(open_writes(0x1 | 0x100));
+        assert!(!open_writes(0x8000), "_O_BINARY alone");
+        assert!(fiopen_writes(0x2 | 0x20));
+        assert!(!fiopen_writes(0x1 | 0x20), "in | binary");
     }
 
     #[test]

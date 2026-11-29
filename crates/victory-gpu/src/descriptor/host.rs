@@ -4524,12 +4524,47 @@ fn movable(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
         || (LISTED_TWIN.with(std::cell::Cell::get) == twin.ptr && *LISTED.get_or_init(|| std::env::var("VICTORY_LIST_TWINS_MOVE").map_or(true, |v| v.trim() != "0")))
 }
 
+/// The text of [`not_moved`]'s line: the eight words of a descriptor that
+/// is not the address and size [`move_raw`] knows, with what was asked.
+fn not_moved_text(words: &[u32; 8], start: u64, bytes: u32, by: u32) -> String {
+    let held: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
+    format!(
+        "a raw view that does not begin on 16 bytes could not be moved: its descriptor is not the address and the size as we know them on this card. Asked: address {start:#x}, {bytes} bytes ({:#x}), to move on by {by}. The descriptor's words: {}. Such views are left empty, and props, plants and trees of a middle band of distance are not drawn: please send this line with the card's name",
+        bytes,
+        held.join(" ")
+    )
+}
+
+/// [`move_raw`] refused the descriptor at `at`: said the first 6 times, with
+/// its words, so that a log from a card of another generation shows how its
+/// descriptors are laid out.
+fn not_moved(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 6 {
+        return;
+    }
+    let mut held = [0u8; 32];
+    // (Sixteen bytes were read already; the rest may not be there.)
+    if !crate::host::read_into(at.ptr as *const u8, &mut held) && !crate::host::read_into(at.ptr as *const u8, &mut held[..16]) {
+        return;
+    }
+    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes([held[4 * i], held[4 * i + 1], held[4 * i + 2], held[4 * i + 3]]));
+    tracing::warn!("{}", not_moved_text(&words, start, bytes, by));
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
 /// no raw view. An AMD descriptor of a raw buffer is its address (48 bits),
 /// its bytes and flags; only one that says just that is changed, and only
 /// where what the handle points at is the descriptor. False: not moved.
+///
+/// Where the descriptor is not that, the view is left empty by the caller,
+/// and the props, plants and trees of the middle levels of detail are not
+/// drawn (the band of distance of 2026-11-26). An RX 6950 XT left every such
+/// view empty (746 of 746 a frame, a tester's log), an RX 7900 XT and the
+/// RX 9070 XT none: the descriptor of that generation is laid out another
+/// way. The first refusals say what it holds ([`not_moved`]).
 pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
     // (Off dwords too, as the typed view it stands for begins there: a view
     // of 16 bit values at an odd one.)
@@ -4543,6 +4578,7 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
     let word = |i: usize| u32::from_le_bytes([words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]]);
     let address = u64::from(word(0)) | u64::from(word(1)) << 32;
     if address != start || word(2) != bytes || start >> 48 != 0 {
+        not_moved(at, start, bytes, by);
         return false;
     }
     let moved = start + u64::from(by);
@@ -6396,6 +6432,17 @@ mod tests {
         assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// The line of a descriptor that could not be moved has what was asked
+    /// and every word it holds, each as eight hexadecimal digits in order.
+    #[test]
+    fn a_descriptor_that_is_not_moved_is_written_out_whole() {
+        let words = [0x1234_5000, 0x0004_0002, 400, 0x9000_0fac, 0, 1, 0xffff_ffff, 7];
+        let text = not_moved_text(&words, 0x2_1234_5000, 400, 8);
+        assert!(text.contains("address 0x212345000, 400 bytes (0x190), to move on by 8"), "{text}");
+        assert!(text.contains("words: 12345000 00040002 00000190 90000fac 00000000 00000001 ffffffff 00000007."), "{text}");
+        assert!(text.starts_with("a raw view that does not begin on 16 bytes could not be moved"));
     }
 
     /// A raw view moved on by some dwords says so in its descriptor, on a

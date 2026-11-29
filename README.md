@@ -171,7 +171,9 @@ What is known to be wrong:
 - **Small textures at multiples of 4 KiB were turned off once,** after the card
   was lost twice on 2026-11-25 with them; the likely cause was mended since
   and two runs (11 minutes) had no loss. If a run ends with "host GPU device
-  removed", run with `-More @{VICTORY_POOL_SMALL='0'}` and report it.
+  removed", run with `-More @{VICTORY_POOL_SMALL='0'; VICTORY_BURY_LAG='64'}`
+  and report it (the second is the wait before a host list is used again,
+  shortened on 2026-11-28 for the memory it holds).
 - The first run of a new build stutters while the driver makes pipelines
   (`victory warm` makes them ahead), and the world takes long to load in.
 
@@ -180,7 +182,7 @@ Measured and not worth it on this PC, so left off: `VICTORY_WIDE_CHUNK`,
 runs of 2026-11-28: under a millisecond, or none at like draws), `VICTORY_PORT_CBV`,
 `VICTORY_PORT_GUARD`, `VICTORY_PORT_JOURNAL`, `VICTORY_WIDE_SPIN`,
 `VICTORY_LANE_CORE`, `VICTORY_WIDE_THREADS`, `VICTORY_WRITTEN_VIEWS`,
-`VICTORY_PORT_RT`, a bigger share of the card for windows
+`VICTORY_PORT_RT` without `-RayTracing`, a bigger share of the card for windows
 (`VICTORY_WINDOWS_BAR_PCT`). `VICTORY_SLOT_EVICT` (letting go of idle textures
 that descriptor slots still show, from another fork) freed nothing here: the
 title shows its textures through heaps its shaders pick from by index, and
@@ -208,6 +210,8 @@ is read.
 | `VICTORY_HOST_TEXTURE_SWEEP=1` (set) | Host copies of textures whose title memory is no longer mapped go after a second while the PC is short of memory (`0`: only by the card's own rule) |
 | `VICTORY_TEXTURE_BLOCK_MB=8`, `VICTORY_TEXTURE_PLACE=fullest` (set) | Texture blocks of that size, new textures placed in the fullest, so that blocks empty and are given back (`64` and `first`: as before) |
 | `VICTORY_POOL_SMALL=1` (set) | Small textures at multiples of 4 KiB in their block instead of 64 KiB (`0`: as before; the first thing to take out if the card is lost) |
+| `VICTORY_BURY_LAG=16` (set) | Host lists are reset 16 landed submissions after their own instead of 64: about a third fewer alive and 0.7 to 1.1 GB less of their command memory in a run of 13 minutes, the frame the same (`64`: as before; take it out with the one above if the card is lost) |
+| `VICTORY_PORT_RT=1` (set with `-RayTracing`) | With ray tracing every second frame waited 40 to 49 ms for the card; without that wait the frames come evenly (a tenth of them over 93 to 115 ms where it was 144 to 166; the mean frame 92 ms where it was 95) (`0`: as before) |
 | `VICTORY_BVH_MISS=1` (set without `-RayTracing`) | The title's rays miss while the ray-tracing structures are not built, instead of walking unbuilt memory: ends the purple plants and bluish shade |
 | `VICTORY_FILE_PHYSICAL=1` | The title's physical memory in temporary files instead of the page file (about 4 GB; `VICTORY_FILE_PHYSICAL_DIR` says where). It runs; what it saves is not measured yet |
 | `VICTORY_KBM_PC=1` | Keyboard and mouse as the pad: W A S D, F2 or the key left of 1 locks the mouse for looking, Esc or P frees it, left button fire, right button aim |

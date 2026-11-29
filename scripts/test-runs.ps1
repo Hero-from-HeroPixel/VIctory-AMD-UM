@@ -3,7 +3,8 @@
 #   scripts\test-runs.ps1 -Exe <path of your own copy's executable>            all runs, in order
 #   scripts\test-runs.ps1 -Exe <path> -Run defaults,filephys                   only these
 #   scripts\test-runs.ps1 -Exe <path> -Run next                                the runs that follow the first round
-#   scripts\test-runs.ps1 -List                                                what the runs are
+#   scripts\test-runs.ps1 -Exe <path> -Run corpus                              the runs that came of reading the Whiplash corpus
+#   scripts\test-runs.ps1 -List                                               what the runs are
 # Before each run it says what to do and waits for Enter (s skips the run, q ends). Close the game
 # by its window when the run's time is up; the script then asks what you saw (one line, kept
 # beside the log) and goes on to the next run.
@@ -89,7 +90,7 @@ $runs = @(
        About = 'Keyboard and mouse as the pad: W A S D, F2 or ~ locks the mouse for looking, Esc or P frees it; left button fire, right button aim.'
        Do = 'Unplug or leave the pad alone. Walk with the keys, lock the mouse and look around, open the pause menu and come back.'
        Look = 'Does looking work and stop when unlocked; does the cursor hide and come back.' }
-    @{ Name = 'tearing'; Minutes = 2
+    @{ Name = 'tearing'; Minutes = 2; Corpus = $true
        More = @{ VICTORY_ALLOW_TEARING = '1'; VICTORY_VSYNC = '0' }
        About = 'Presents that may tear (for displays with variable refresh).'
        Do = 'Walk and turn the camera; change between windowed and full screen once if you use that.'
@@ -129,6 +130,28 @@ $runs = @(
        About = 'Every present waits for the display''s refresh: does the split-second flicker of the whole picture go away? (It is in main too, and not in the frames we render.)'
        Do = 'Stand where you saw the flicker, camera still, as in the "flicker" run.'
        Look = 'Flickers: fewer, none, or as before. Also say what the display is and whether FreeSync / variable refresh is on.' }
+    # The runs that came of reading the Whiplash corpus on 2026-11-28 (-Run corpus): no build is
+    # needed for them, each sets one thing. Compare with "lean" (the defaults of today).
+    @{ Name = 'burylag'; Minutes = 20; Extra = $true; Corpus = $true
+       More = @{ VICTORY_BURY_LAG = '16' }
+       About = 'NOW A DEFAULT of play.ps1 (2026-11-28), so this run is "defaults" by another name. Host lists are reset 16 landed submissions after their own, not 64: fewer alive, and their command memory (blocks of 32 MB, 5.4 GB in "lean") with them. Another AMD tester: about 2 GB less. The lag was put in against lost devices.'
+       Do = 'The usual route for 20 minutes, with a drive, the shore and a room: as "lean".'
+       Look = 'A freeze and the game ending (a lost device): that is the answer too. Anything drawn wrong that was right.' }
+    @{ Name = 'portrt'; Minutes = 5; Extra = $true; Corpus = $true; RayTracing = $true
+       More = @{ VICTORY_AB = '20,VICTORY_PORT_RT'; VICTORY_RT_STAMPS = '1' }
+       About = 'With -RayTracing. A/B, 20 s phases: the wait of the submitting thread for one small fill of upload memory (21-31 ms every second frame on another RX 9070 XT) taken away. Shaders may be translated once more at the start.'
+       Do = 'Wait until the picture is whole, then STAND STILL outdoors with the camera still for the whole run: the phases are compared.'
+       Look = 'Lighting that changes every 20 s, flicker, anything black in the on phases.' }
+    @{ Name = 'samplers'; Minutes = 6; Extra = $true; Corpus = $true
+       More = @{ VICTORY_LIBRARY_STATIC_SAMPLERS = '0' }
+       About = 'Pipelines whose programs read fixed samplers are made anew at each start, not taken from the library of an earlier one (on an NVIDIA card those read the wrong samplers: recoloured plants). The start takes longer: wait for the picture.'
+       Do = 'Wait until the picture is whole (the frame line''s "being made" is 0). Then go where faces at a middle distance looked green or wrong, and to plants that had odd colours.'
+       Look = 'Faces at a middle distance and plants: right now, or as before?' }
+    @{ Name = 'pipewait'; Minutes = 8; Extra = $true; Corpus = $true
+       More = @{ VICTORY_PIPELINE_WAIT_MS = '50' }
+       About = 'A frame waits at most 50 ms for pipelines being made, not 500: three of the long frames of earlier runs were one such wait each.'
+       Do = 'The usual route with a drive into parts of the map you have not been in today (new pipelines).'
+       Look = 'Hitches: fewer or as before. Objects missing for a moment where they were not (their pipeline was not waited for).' }
 )
 
 if ($List) {
@@ -136,7 +159,7 @@ if ($List) {
         $set = if ($r.More.Count) { ($r.More.Keys | Sort-Object | ForEach-Object { "$_=$($r.More[$_])" }) -join ' ' } else { '(nothing set)' }
         $kind = if ($r.Gate) { 'GATE ' } elseif ($r.Next) { 'next ' } elseif ($r.Extra) { 'extra' } else { 'trial' }
         $time = if ($r.Minutes) { "$($r.Minutes) min" } else { 'as long as it takes' }
-        $flag = if ($r.FrameGen) { ' -FrameGen' } else { '' }
+        $flag = if ($r.FrameGen) { ' -FrameGen' } elseif ($r.RayTracing) { ' -RayTracing' } else { '' }
         "{0,-10} {1}  {2,-19} {3}{4}" -f $r.Name, $kind, $time, $set, $flag
         "           $($r.About)"
     }
@@ -151,6 +174,7 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $names = $runs | ForEach-Object { $_.Name }
 $wanted = if ($Run -contains 'all') { $runs | Where-Object { -not $_.Extra } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'next') { $runs | Where-Object { $_.Next } | ForEach-Object { $_.Name } }
+    elseif ($Run -contains 'corpus') { $runs | Where-Object { $_.Corpus } | ForEach-Object { $_.Name } }
     else { $Run }
 $unknown = $wanted | Where-Object { $_ -notin $names }
 if ($unknown) { Write-Host "No run named $($unknown -join ', '). The runs: $($names -join ', ')."; exit 1 }
@@ -170,7 +194,7 @@ foreach ($r in $runs | Where-Object { $_.Name -in $wanted }) {
     Write-Host ("=== {0} ({1}) ===" -f $r.Name, $(if ($r.Gate) { 'gate' } else { 'trial' })) -ForegroundColor Cyan
     Write-Host $r.About
     $set = if ($r.More.Count) { ($r.More.Keys | Sort-Object | ForEach-Object { "$_=$($r.More[$_])" }) -join ' ' } else { '(nothing set)' }
-    Write-Host "Settings: $set$(if ($r.FrameGen) { ' -FrameGen' })"
+    Write-Host "Settings: $set$(if ($r.FrameGen) { ' -FrameGen' })$(if ($r.RayTracing) { ' -RayTracing' })"
     Write-Host "Do:       $($r.Do)"
     Write-Host "Look at:  $($r.Look)"
     Write-Host ("Time:     {0}" -f $(if ($r.Minutes) { "about $($r.Minutes) minutes, then close the game by its window" } else { 'as long as it takes, then close the game by its window' }))
@@ -182,7 +206,7 @@ foreach ($r in $runs | Where-Object { $_.Name -in $wanted }) {
     $log = Join-Path $Out "$($r.Name).log"
     $writer = New-Object System.IO.StreamWriter($log, $false, (New-Object System.Text.UTF8Encoding($false)))
     $began = Get-Date
-    $writer.WriteLine("# run $($r.Name); settings: $set$(if ($r.FrameGen) { ' -FrameGen' }); build $Build of $built; branch $branch at $commit with $changed files changed; started $($began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
+    $writer.WriteLine("# run $($r.Name); settings: $set$(if ($r.FrameGen) { ' -FrameGen' })$(if ($r.RayTracing) { ' -RayTracing' }); build $Build of $built; branch $branch at $commit with $changed files changed; started $($began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
     # (`{out}` in a setting: the folder of the logs. A folder named there is made.)
     $more = @{}
     foreach ($k in $r.More.Keys) { $more[$k] = $r.More[$k].Replace('{out}', $Out) }
@@ -197,6 +221,7 @@ foreach ($r in $runs | Where-Object { $_.Name -in $wanted }) {
         }
     }
     if ($r.FrameGen) { $switches.FrameGen = $true }
+    if ($r.RayTracing) { $switches.RayTracing = $true }
     try {
         # Every line of the layer as it wrote it: one record a line, without the console's wrapping
         # and colour codes (what `Tee-Object` kept), in UTF-8.

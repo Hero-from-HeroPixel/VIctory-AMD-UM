@@ -31,6 +31,10 @@ $specific = @{
     small     = @{ Must = @('textures in blocks by their piece'); Show = @('textures in blocks by their piece', 'memory in blocks') }
     sweepblocks = @{ Must = @('memory in blocks'); Show = @('no longer mapped, let go while the PC is short', 'memory in blocks') }
     lean      = @{ Must = @('memory in blocks', 'textures in blocks by their piece'); Show = @('no longer mapped, let go while the PC is short', 'textures in blocks by their piece', 'memory in blocks') }
+    burylag   = @{ Must = @('host lists alive'); Show = @('host lists alive', ' of 32.00 MB write-combined', 'memory in blocks') }
+    portrt    = @{ Must = @('renderer port RT'); Show = @('renderer port RT', 'waited for flights, per frame') }
+    samplers  = @{ Show = @('pipelines: ') }
+    pipewait  = @{ Must = @('host pipeline wait budget per frame millis=50'); Show = @('host pipeline wait budget per frame') }
 }
 # In no run.
 $never = @(

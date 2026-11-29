@@ -348,19 +348,28 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// Moves a container of the old layout (blob files named by encoded name,
 /// a `.display` file) into a committed version, then removes it.
+///
+/// Every blob is read before anything is committed: one that cannot be read
+/// now (another program holds the file) leaves the old container whole, to be
+/// moved at a later listing. (Left out, it was lost: the rest was committed
+/// and the old folder removed.)
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(old).ok()? {
+            let unread = |error: &std::io::Error| {
+                tracing::warn!(container = name, %error, "a game save of the old layout could not be read: left as it is, not moved");
+            };
+            let entry = entry.inspect_err(unread).ok()?;
+            // Other files (`.display`) are no blobs.
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else {
+                continue;
+            };
+            blobs.push((blob, std::fs::read(entry.path()).inspect_err(unread).ok()?));
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -1279,6 +1288,31 @@ mod tests {
         let other = Provider::open(saves.path(), Some("other")).unwrap();
         assert_eq!(state(&other.root), None);
         assert_eq!(state(&scid.root), kept);
+    }
+
+    /// A container of the old layout with a blob another program holds open
+    /// is not moved in part: it stays whole and is moved once it can be read.
+    #[test]
+    fn a_blob_that_cannot_be_read_keeps_the_old_container() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let saves = tempfile::tempdir().unwrap();
+        let old = saves.path().join(file_name("Slot"));
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join(".display"), "one").unwrap();
+        std::fs::write(old.join(file_name("a")), "old a").unwrap();
+        std::fs::write(old.join(file_name("b")), "old b").unwrap();
+
+        // Open and shared with nobody: reading it is refused.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b"))).unwrap();
+        assert!(containers(saves.path()).is_empty(), "moved without a blob");
+        assert!(old.join(file_name("a")).is_file() && old.join(file_name("b")).is_file() && old.join(".display").is_file());
+        assert!(!container_dir(saves.path(), "Slot").exists(), "a version was committed");
+
+        drop(held);
+        let found = containers(saves.path());
+        assert_eq!(found, [("Slot".to_string(), container_dir(saves.path(), "Slot"))]);
+        assert!(!old.exists());
+        assert_eq!(state(saves.path()), old_state());
     }
 
     #[test]

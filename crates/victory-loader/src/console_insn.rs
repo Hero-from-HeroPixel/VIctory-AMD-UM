@@ -319,8 +319,18 @@ fn writable(va: usize, bytes: usize) -> bool {
 /// for up to [`ANSWERS`] answers: the write then faults inside the handler, which the guard
 /// on view memory opens as it does any write, and which is a crash otherwise (as the
 /// unchecked single-line emulation behind this one already is).
+///
+/// Pages that can be read and not written count too: the write watch keeps the title's
+/// pages so until their first write, and the write from in here faults and is opened by the
+/// guard as any write of the title's is. (Taken for not writable, a `clzero` on such a page
+/// was handed on as an illegal instruction: the end of the title on a processor without
+/// the instruction.) On a page nothing opens, the write faults as the real instruction does.
 fn writable_to(va: usize, end: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    const WRITTEN: u32 = PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY;
     let remember = remembers();
     if remember {
         let (regions, answers) = WRITABLE.with(Cell::get);
@@ -335,7 +345,7 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 {
+    if !found || m.State != MEM_COMMIT || m.Protect & WRITTEN == 0 {
         return None;
     }
     let (from, to) = (m.BaseAddress as usize, m.BaseAddress as usize + m.RegionSize);
@@ -434,12 +444,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         ConsoleOnly::ClzeroLoop { end_reg } => {
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
             // (and not again: the next time it is plain stores)
-            if len == 12
+            let replaced = len == 12
                 && patches_clzero()
                 // SAFETY: the title's code, where the loop's first instruction just faulted.
-                && unsafe { patch_clzero(rip, &code[..12]) }
-            {
-                #[cfg(feature = "diagnostics")]
+                && unsafe { patch_clzero(rip, &code[..12]) };
+            #[cfg(feature = "diagnostics")]
+            if replaced {
                 sites::patched();
             }
             let regs: [u64; 16] = [
@@ -468,7 +478,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             }
             let done = (at - first) / 64;
             if done == 0 {
-                return 0;
+                // Nothing there can be written. Where the loop was replaced just now, the
+                // instruction that faulted is no more: the thread goes on at the same place,
+                // into the plain stores, and takes the access violation the real loop takes.
+                // (Handed on as an illegal instruction at code that no longer holds one, it
+                // ended the title with a report of the wrong fault.)
+                return if replaced { CONTINUE_EXECUTION } else { 0 };
             }
             ZEROED.fetch_add((done * 64) as u64, Relaxed);
             ctx.Rax = ctx.Rax.wrapping_add((done * 64) as u64);
@@ -649,5 +664,88 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    /// The page the test's own guard opens at its first write, as the write watch does the
+    /// title's pages.
+    static GUARDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static OPENED: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "system" fn open_guarded(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+        // SAFETY: the record of the exception being dispatched.
+        let record = unsafe { &*(*info).ExceptionRecord };
+        let page = GUARDED.load(Relaxed);
+        let at = record.ExceptionInformation[1];
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || page == 0 || !(page..page + 4096).contains(&at) {
+            return 0;
+        }
+        let mut old = 0;
+        // SAFETY: the test's own page.
+        unsafe { VirtualProtect(page as *const _, 4096, PAGE_READWRITE, &mut old) };
+        OPENED.fetch_add(1, Relaxed);
+        CONTINUE_EXECUTION
+    }
+
+    /// A `clzero` whose line lies in a page that is read-only until its first write (the
+    /// write watch's guard): emulated, the guard opening the page under the write. And a loop
+    /// over memory nothing can write: once replaced, the thread goes on at the same place.
+    #[test]
+    fn clzero_on_a_page_guarded_against_writes() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RemoveVectoredExceptionHandler};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        // SAFETY: memory of our own; the handler opens only that page.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            std::slice::from_raw_parts_mut(page, 4096).fill(0xaa);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_READONLY, &mut old), 0);
+            GUARDED.store(page as usize, Relaxed);
+            let guard = AddVectoredExceptionHandler(1, Some(open_guarded));
+            assert!(!guard.is_null());
+
+            let code = [0x0fu8, 0x01, 0xfc, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = code.as_ptr() as u64;
+            context.Rax = page as u64 + 64 + 5; // inside the second line
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION, "handed on as an illegal instruction");
+            assert_eq!(context.Rip, code.as_ptr() as u64 + 3);
+            assert_eq!(OPENED.load(Relaxed), 1, "the guard opened the page under the write");
+            let now = std::slice::from_raw_parts(page, 4096);
+            assert!(now[64..128].iter().all(|&b| b == 0));
+            assert!(now[..64].iter().chain(&now[128..]).all(|&b| b == 0xaa));
+
+            // The loop, its first line in memory nothing opens (a page of its own: the first
+            // one is remembered as writable on this thread).
+            GUARDED.store(0, Relaxed);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!page.is_null());
+            let text = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(text, 0);
+            let the_loop = [0x0fu8, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3];
+            std::ptr::copy_nonoverlapping(the_loop.as_ptr(), (text + 16) as *mut u8, the_loop.len());
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = text as u64 + 16;
+            context.Rax = page as u64;
+            context.Rdx = page as u64 + 128;
+            let answer = emulate(&mut context);
+            if patches_clzero() {
+                assert_eq!(*((text + 16) as *const u8), 0xe9, "a jump");
+                assert_eq!(answer, CONTINUE_EXECUTION, "an illegal instruction reported where a jump stands now");
+            } else {
+                assert_eq!(answer, 0);
+            }
+            assert_eq!((context.Rip, context.Rax), (text as u64 + 16, page as u64), "nothing was done: the thread is where it was");
+
+            RemoveVectoredExceptionHandler(guard);
+            VirtualFree(text as *mut _, 0, MEM_RELEASE);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
     }
 }

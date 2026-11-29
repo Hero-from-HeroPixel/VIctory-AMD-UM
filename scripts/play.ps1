@@ -59,6 +59,14 @@ if ($Safe) {
     # VICTORY_TEXTURE_PLACE='first'; VICTORY_POOL_SMALL='0'}
     $settings.VICTORY_HOST_TEXTURE_SWEEP = '1'; $settings.VICTORY_TEXTURE_BLOCK_MB = '8'
     $settings.VICTORY_TEXTURE_PLACE = 'fullest'; $settings.VICTORY_POOL_SMALL = '1'
+    # Host lists are reset 16 landed submissions after their own, not 64 (run "burylag",
+    # 2026-11-28, 13 minutes): 1,000-1,100 of them alive where there were 1,550-1,720, and of their
+    # command memory (blocks of 32 MB, which a reset does not give back) 4.2-4.7 GB where there
+    # were 5.4; private bytes 23.3-23.8 GB where "lean" had 26.2-26.8 at the same minutes. The
+    # frame the same, no lost device. Found by mcpeace on an RX 7800 XT. The wait was put in
+    # against lost devices: if the card is lost, take this out with VICTORY_POOL_SMALL.
+    # To go back: -More @{VICTORY_BURY_LAG='64'}
+    $settings.VICTORY_BURY_LAG = '16'
 }
 # Without the ray-tracing structure builder the title's rays walked structures that were never
 # built, and the screen probes turned what they found into violet light: purple plants, bluish
@@ -66,6 +74,12 @@ if ($Safe) {
 # Not with -Safe, and it does nothing with -RayTracing. To go back: -More @{VICTORY_BVH_MISS='0'}
 if (-not $RayTracing -and -not $Safe) { $settings.VICTORY_BVH_MISS = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_AMBIENT_RT = '0.7,1.5' }
+# With the builder on, every second frame waited 40-49 ms for one small fill of upload memory
+# until the card had landed everything (run "portrt", 2026-11-28, A/B standing at 5,000 draws:
+# median 118-142 ms a frame and a tenth of the frames over 144-166 without this, 83-97 and
+# 93-115 with; the mean 95 and 92: the frames come evenly, there are hardly more of them).
+# Found on this fork by orelha on an RX 9070 XT. To go back: -More @{VICTORY_PORT_RT='0'}
+if ($RayTracing -and -not $Safe) { $settings.VICTORY_PORT_RT = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 if ($FrameGen) {
     # Frame generation takes its depth and motion from the host's FSR upscale.

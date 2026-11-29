@@ -268,7 +268,7 @@ is read.
 | `VICTORY_CULL_PROBE=1` | The card's side of the title's culling and of the draws that follow it |
 | `VICTORY_NEUTRAL=<rrggbbaa>` | The stand-in texture in a colour of its own, to tell a waiting texture from a dark one |
 | `VICTORY_INPLACE_POOL=1` | An experiment: the title's physical pages as sections the card opens, so buffers are placed on them with no copy |
-| `--console series-s` | The Series S profile: 1080p output, a softer picture |
+| `-SeriesS` (or `--console series-s` to `victory run`) | The Series S profile: the title draws at about 1280x720 for a 1080p output (a softer picture) and asks for less memory. It is for cards short of memory: it lightens the card's work, not the processor's, and the frame here is set by the processor (a tester on an RX 9070 XT and a Ryzen 5 7600X: 12 fps at 7,700 draws with the card a third busy). It does not go with `-Fsr4K` or `-FrameGen`: the host's FSR is for the Series X profile only. Not run on this PC |
 | `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile): 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160, and for wide screens 2560x1080, 3440x1440, 3840x1080, 5120x1440 (the title frames those itself, nothing is stretched). With `-Fsr4K` too. Not run on this PC |
 | `VICTORY_UI_RES=2560x1440` | The size the title's interface is told, for a 16:9 interface on a wide screen while the world stays wide. Not run on this PC |
 | `VICTORY_BORDERLESS=1` | The title's window without a frame, fitted to the screen and centred. Not run on this PC |
@@ -295,7 +295,9 @@ Build with `--features diagnostics`: without it the memory lines and most of
 the switches in the table above are not in the executable.
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+something is wrong. `-RayTracing` turns the title's ray-traced indirect light on. `-SeriesS`
+starts the title as a Series S (under "Switches"; not with `-Fsr4K` or
+`-FrameGen`).
 
 ### Taking a log of a run
 

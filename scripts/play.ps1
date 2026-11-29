@@ -2,6 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -SeriesS      the Series S profile (1080p output, less memory asked for); not run on the PC this fork is measured on
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (native, ultra, quality, balanced or performance)
 # -FrameGen     AMD FidelityFX frame generation on the host's upscaled frames (FSR 4K quality
 #               unless -Fsr4K names another, and without VICTORY_THIN)
@@ -12,6 +13,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$SeriesS,
     [ValidateSet('native', 'ultra', 'quality', 'balanced', 'performance')][string]$Fsr4K,
     [switch]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -73,6 +75,9 @@ if ($Safe) {
 # blotches in shade. Now such rays miss (seen 2026-11-28: "plants look good, rooms are good too").
 # Not with -Safe, and it does nothing with -RayTracing. To go back: -More @{VICTORY_BVH_MISS='0'}
 if (-not $RayTracing -and -not $Safe) { $settings.VICTORY_BVH_MISS = '1' }
+# The host's FSR (and frame generation, which takes its depth and motion from it) is made for the
+# Series X profile's 3840x2160 mode only: the layer ends the start with "FSR 4K requires Series X mode".
+if ($SeriesS -and ($Fsr4K -or $FrameGen)) { Write-Host "-SeriesS does not go with -Fsr4K or -FrameGen: the host's FSR is for the Series X profile only."; exit 1 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_AMBIENT_RT = '0.7,1.5' }
 # With the builder on, every second frame waited 40-49 ms for one small fill of upload memory
 # until the card had landed everything (run "portrt", 2026-11-28, A/B standing at 5,000 draws:
@@ -104,4 +109,5 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+$console = if ($SeriesS) { 'series-s' } else { 'series-x' }
+try { & $victory run $Exe --execute --console $console } finally { Pop-Location }

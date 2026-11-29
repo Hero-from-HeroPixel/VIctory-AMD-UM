@@ -368,12 +368,53 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
 /// runtime and of the driver alike (3.5 GB in run 60's gameplay, growing by
 /// some 2 MB a frame, and nothing said whose): this says which part is
 /// ours. Bigger blocks are allocations of their own in the map.
-static OWN: [Bank<8>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; 8]) }; BANKS];
+///
+/// Counts 0..4 are the bytes alive by class, 4..8 the blocks alive, 8..12 the
+/// blocks ever made and 12..16 the bytes ever made (the last two only go up:
+/// [`log_allocation_rate`] reads their change between two lines).
+static OWN: [Bank<16>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; 16]) }; BANKS];
 
 /// Count `i` of [`OWN`], all sets together (a block made by one thread and
 /// released by another leaves one set below zero: the sum is right).
 fn owned(i: usize) -> u64 {
     OWN.iter().fold(0u64, |sum, b| sum.wrapping_add(b.0[i].load(Relaxed)))
+}
+
+/// What our own code asked the allocator for since the last time this ran
+/// (one line with the memory report): blocks made by size of block, bytes,
+/// per frame, and how the live count moved. Added 2026-11-29 for the memory
+/// question: 2.3 million blocks alive (99.8 % under 4 KiB) in run 143135's
+/// gameplay, and the live count only said how many, not how fast they come
+/// and go (a block made and released in between leaves it unchanged).
+fn log_allocation_rate() {
+    static PREV: Mutex<Option<(std::time::Instant, u64, [u64; 8], u64)>> = Mutex::new(None);
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let made: [u64; 8] = std::array::from_fn(|i| owned(8 + i));
+    let live: u64 = (4..8).map(owned).fold(0u64, |a, b| a.wrapping_add(b));
+    let now = std::time::Instant::now();
+    let frame = crate::frame::current();
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, frame_then, made_then, live_then)) = *prev {
+        let secs = now.duration_since(at).as_secs_f64();
+        let frames = frame.saturating_sub(frame_then).max(1);
+        let calls: [u64; 4] = std::array::from_fn(|i| made[i].wrapping_sub(made_then[i]));
+        let bytes: u64 = (4..8).map(|i| made[i].wrapping_sub(made_then[i])).sum();
+        let total: u64 = calls.iter().sum();
+        tracing::info!(
+            "memory, allocation rate over {secs:.1} s and {frames} frames: {total} blocks made by our own code \
+             ({:.0} a frame; under 4 KiB {}, to 64 KiB {}, to 1 MiB {}, larger {}), {:.0} MB asked for \
+             ({:.2} MB a frame), live blocks {:+} (one made and released in between leaves the live count alone)",
+            total as f64 / frames as f64,
+            calls[0],
+            calls[1],
+            calls[2],
+            calls[3],
+            mb(bytes),
+            mb(bytes) / frames as f64,
+            live.wrapping_sub(live_then) as i64,
+        );
+    }
+    *prev = Some((now, frame, made, live));
 }
 
 /// Formats already-collected byte counts for the optional category line.
@@ -406,6 +447,8 @@ fn own(size: usize, made: bool) {
     if made {
         own[class].fetch_add(size as u64, Relaxed);
         own[4 + class].fetch_add(1, Relaxed);
+        own[8 + class].fetch_add(1, Relaxed);
+        own[12 + class].fetch_add(size as u64, Relaxed);
     } else {
         own[class].fetch_sub(size as u64, Relaxed);
         own[4 + class].fetch_sub(1, Relaxed);
@@ -1059,6 +1102,7 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    log_allocation_rate();
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.

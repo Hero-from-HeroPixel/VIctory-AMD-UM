@@ -671,6 +671,43 @@ fn cstring(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
 }
 
+/// Whether a save call is said at info level: what the title asks of its
+/// game saves and what came of it, so a run's log shows when the title
+/// saves. Container and blob names are the title's own; no host folder is
+/// said. At most 2000 lines a run; `VICTORY_SAVE_LOG=0` leaves them out.
+fn say() -> Option<u32> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SAVE_LOG").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let n = LINES.fetch_add(1, Ordering::Relaxed) + 1;
+    match n {
+        ..=2000 => Some(n),
+        2001 => {
+            tracing::info!("game save calls: 2000 said, no more this run");
+            None
+        }
+        _ => None,
+    }
+}
+
+fn say_read(c: &Container, result: &Result<Vec<(String, Vec<u8>)>, HRESULT>) {
+    if let Some(n) = say() {
+        let (blobs, bytes, hr) = match result {
+            Ok(b) => (b.len(), b.iter().map(|(_, d)| d.len()).sum::<usize>(), S_OK),
+            Err(hr) => (0, 0, *hr),
+        };
+        tracing::info!(n, container = c.name, blobs, bytes, hr = hr_text(hr), "game save: read");
+    }
+}
+
+fn hr_text(hr: HRESULT) -> String {
+    format!("{:#010x}", hr as u32)
+}
+
 static INIT: u8 = 0;
 static QUOTA_CALL: u8 = 0;
 static DELETE: u8 = 0;
@@ -690,6 +727,10 @@ extern "system" fn initialize_async(
     } else {
         Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
+    if let Some(n) = say() {
+        let hr = result.as_ref().err().copied().unwrap_or(S_OK);
+        tracing::info!(n, config = text(config).unwrap_or_default(), hr = hr_text(hr), "game save: provider opened");
+    }
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
 extern "system" fn initialize_result(
@@ -728,6 +769,9 @@ extern "system" fn delete_async(
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
     };
+    if let Some(n) = say() {
+        tracing::info!(n, container = text(name).unwrap_or_default(), hr = hr_text(hr), "game save: container deleted");
+    }
     xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -750,6 +794,9 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
+    if let Some(n) = say() {
+        tracing::info!(n, container = name, "game save: container asked about");
+    }
     report(&p.root, |n| n == name, context, callback);
     S_OK
 }
@@ -763,6 +810,9 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
+    if let Some(n) = say() {
+        tracing::info!(n, "game save: containers listed");
+    }
     report(&p.root, |_| true, context, callback);
     S_OK
 }
@@ -828,7 +878,9 @@ extern "system" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
+    let result = read(c, names(blob_names, wanted));
+    say_read(c, &result);
+    let blobs = match result {
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
@@ -851,7 +903,11 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => {
+            let result = read(c, names(blob_names, count));
+            say_read(c, &result);
+            result.map(|blobs| layout(&blobs, 0))
+        }
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -955,6 +1011,34 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    if let Some(n) = say() {
+        match get(update) {
+            Some(u) => {
+                let written: Vec<String> = u
+                    .changes
+                    .iter()
+                    .map(|(name, data)| match data {
+                        Some(d) => format!("{name} {} bytes", d.len()),
+                        None => format!("{name} deleted"),
+                    })
+                    .collect();
+                let version = {
+                    let _saves = saves_lock();
+                    current(&u.dir).ok().flatten().map_or(0, |v| v.highest)
+                };
+                tracing::info!(
+                    n,
+                    container = u.name,
+                    display = u.display.as_deref().unwrap_or(""),
+                    blobs = written.join(", "),
+                    version,
+                    hr = hr_text(hr),
+                    "game save: update submitted"
+                );
+            }
+            None => tracing::info!(n, hr = hr_text(hr), "game save: update submitted without an update"),
+        }
+    }
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {

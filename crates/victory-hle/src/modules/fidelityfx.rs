@@ -106,6 +106,116 @@ struct DispatchUpscale {
     settings: [u32; 10],
 }
 
+/// What the title sent for an upscaling, without what is different every
+/// frame (the jitter, the frame time): [`note_sent`] says it when it changes.
+/// For the title's binoculars with the host's FSR (2026-11-29, preset native:
+/// coloured noise over the whole picture, where the title's own upscaler drew
+/// them right): the log said only the first dispatch, and not what the title
+/// sent when it zoomed. Floats are kept as their bits, so that a NaN does not
+/// differ from itself.
+#[derive(Clone, Copy, PartialEq)]
+struct Sent {
+    render: [u32; 2],
+    upscale: [u32; 2],
+    output: [u32; 2],
+    /// A bit for each of the seven resources the title gave.
+    given: u8,
+    states: [u32; 7],
+    descriptions: [[u32; 8]; 7],
+    sharpening: u32,
+    sharpness: u32,
+    pre_exposure: u32,
+    reset: bool,
+    /// Near, far, vertical field of view, view space to metres.
+    camera: [u32; 4],
+    flags: u32,
+}
+
+impl Sent {
+    fn of(d: &DispatchUpscale, output: [u32; 2]) -> Sent {
+        let mut given = 0u8;
+        let mut states = [0u32; 7];
+        let mut descriptions = [[0u32; 8]; 7];
+        for (i, r) in d.resources.iter().enumerate() {
+            if !r.resource.is_null() {
+                given |= 1 << i;
+                states[i] = r.state;
+                descriptions[i] = r.description;
+            }
+        }
+        let s = &d.settings;
+        Sent {
+            render: d.render_size,
+            upscale: d.upscale_size,
+            output,
+            given,
+            states,
+            descriptions,
+            sharpening: s[0],
+            sharpness: s[1],
+            pre_exposure: s[3],
+            reset: s[4] & 0xff != 0,
+            camera: [s[5], s[6], s[7], s[8]],
+            flags: s[9],
+        }
+    }
+}
+
+struct SentLog {
+    last: Option<Sent>,
+    lines: u32,
+    at: Option<std::time::Instant>,
+}
+
+static SENT: Mutex<SentLog> = Mutex::new(SentLog { last: None, lines: 0, at: None });
+
+/// Says what the title sent when it differs from what was said last
+/// (`VICTORY_FSR_LOG=0` leaves it out): at most 300 lines a run, and after
+/// the first eight no more than five a second (a zoom that moves the field
+/// of view every frame would otherwise fill the log); a change held back is
+/// said when the rate allows, since it is not taken for said.
+fn note_sent(d: &DispatchUpscale, output: [u32; 2]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FSR_LOG").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let sent = Sent::of(d, output);
+    let mut log = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    if log.last == Some(sent) || log.lines >= 300 {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if log.lines >= 8 && log.at.is_some_and(|t| now.duration_since(t).as_millis() < 200) {
+        return;
+    }
+    log.last = Some(sent);
+    log.lines += 1;
+    log.at = Some(now);
+    let f = |i: usize| f32::from_bits(sent.camera[i]);
+    tracing::info!(
+        n = log.lines,
+        render = ?sent.render,
+        upscale = ?sent.upscale,
+        output = ?sent.output,
+        given = format_args!("{:#04x}", sent.given),
+        reset = sent.reset,
+        flags = format_args!("{:#x}", sent.flags),
+        sharpening = sent.sharpening & 0xff,
+        sharpness = f32::from_bits(sent.sharpness),
+        pre_exposure = f32::from_bits(sent.pre_exposure),
+        near = f(0),
+        far = f(1),
+        fov = f(2),
+        view_to_metres = f(3),
+        jitter = ?d.jitter,
+        motion_scale = ?d.motion_scale,
+        frame_time_ms = f32::from_bits(d.settings[2]),
+        states = ?sent.states,
+        descriptions = format_args!("{:x?}", sent.descriptions),
+        "FidelityFX: the title's upscaling is sent differently from before"
+    );
+}
+
 const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
 const _: () = assert!(size_of::<Resource>() == 0x30);
 const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
@@ -652,6 +762,7 @@ fn record_dispatch(
     let output = dispatch.resources[6].resource.cast::<Object>();
     // Depth and motion as the title names them, for frame generation.
     let title = *dispatch;
+    note_sent(&title, output_size);
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
@@ -893,6 +1004,49 @@ mod tests {
         assert_eq!((f.frame_time_ms, f.reset, f.flags), (33.3, true, 0x29));
         assert_eq!(f.camera, [0.1, 1000.0, 1.2, 1.0]);
         assert_eq!((f.depth_desc[1], f.motion_desc[1]), (7, 9));
+    }
+
+    /// What [`note_sent`] compares: the sizes, flags, camera and masks, and
+    /// not the jitter or the frame time that are new every frame.
+    #[test]
+    fn what_the_title_sent_differs_by_camera_and_reset_and_not_by_jitter() {
+        let mut settings = [0u32; 10];
+        settings[5] = 0.1f32.to_bits();
+        settings[6] = 1000.0f32.to_bits();
+        settings[7] = 1.2f32.to_bits();
+        settings[8] = 1.0f32.to_bits();
+        settings[9] = 0x29;
+        let mut resources = [Resource { resource: null_mut(), description: [0; 8], state: 0 }; 7];
+        resources[0].resource = 8 as *mut c_void;
+        resources[1].resource = 16 as *mut c_void;
+        let base = DispatchUpscale {
+            header: header(DISPATCH_UPSCALE, null_mut()),
+            list: null_mut(),
+            resources,
+            jitter: [0.25, -0.5],
+            motion_scale: [1920.0, 1080.0],
+            render_size: [1920, 1080],
+            upscale_size: [1920, 1080],
+            settings,
+        };
+        let a = Sent::of(&base, [1920, 1080]);
+        assert_eq!(a.given, 0b11);
+        // The jitter and the frame time are new every frame: the same.
+        let mut moved = base;
+        moved.jitter = [-0.25, 0.125];
+        moved.settings[2] = 16.6f32.to_bits();
+        assert!(Sent::of(&moved, [1920, 1080]) == a);
+        // A zoom (the field of view), a reset, another size or a mask given: different.
+        let mut zoom = base;
+        zoom.settings[7] = 0.2f32.to_bits();
+        assert!(Sent::of(&zoom, [1920, 1080]) != a);
+        let mut reset = base;
+        reset.settings[4] = 1;
+        assert!(Sent::of(&reset, [1920, 1080]) != a);
+        assert!(Sent::of(&base, [1280, 720]) != a);
+        let mut masked = base;
+        masked.resources[3].resource = 24 as *mut c_void;
+        assert!(Sent::of(&masked, [1920, 1080]) != a);
     }
 
     #[test]

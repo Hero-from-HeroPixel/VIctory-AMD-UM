@@ -2,7 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
+# -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (native, ultra, quality, balanced or performance)
 # -FrameGen     AMD FidelityFX frame generation on the host's upscaled frames (FSR 4K quality
 #               unless -Fsr4K names another, and without VICTORY_THIN)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
@@ -12,7 +12,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('native', 'ultra', 'quality', 'balanced', 'performance')][string]$Fsr4K,
     [switch]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}

@@ -60,6 +60,16 @@ want of memory; the frame did not get shorter that day, the memory did.
 
 Fixed here:
 
+- **Black sand under water, and sound that cut in and out (2026-11-28,
+  evening).** The title's indirect mesh draws carry their group count in the
+  first of three numbers, and the clamp that guards them multiplied all three;
+  the other two are not counts, so whole draws were thrown out (the sea bed
+  among them). The music and speech streams ran dry when a frame was long and
+  did not start again: the decoder now refills a stream that ran dry
+  (`VICTORY_XMA_REFILL`, on; `0` is as before), and its thread runs above the
+  others and looks every millisecond. Seen in one run of 3 minutes at a beach
+  with the radio on: the sand right, the sound steady, the frame no longer
+  than before (46 ms at 8,500 draws). From Zelbrad's pull request 2.
 - **Purple plants and bluish blotches in shade (2026-11-28).** Without the
   ray-tracing structure builder the title's rays walked structures that were
   never built, and its screen probes turned what they found into violet
@@ -191,6 +201,7 @@ is read.
 |---|---|
 | `-RayTracing` | The title's own ray-traced indirect light, kept in a band of the stand-in's estimate; about a third slower |
 | `-Safe` | Without the newer, faster ways: the first thing to try when something is wrong |
+| `-Fsr4K native`, `ultra`, `quality`, `balanced`, `performance` | AMD's FSR 4 on the host, from the full output size down to half of it a side (under "FSR 4 upscaling and frame generation") |
 | `VICTORY_PORT_CONSTANTS=1` (set) | The title's 185 MB graphics heap is read by the card where the title writes it |
 | `VICTORY_CARD_BUFFERS_MIN_MB=2` (set) | Buffers from 2 MiB are compared on the card instead of on the processor |
 | `VICTORY_SECTION_MB=256` (set) | The title's physical memory in sections of that many MB (`0`: one section, as before; 256 or more with the setting above) |
@@ -213,7 +224,12 @@ is read.
 | `VICTORY_NEUTRAL=<rrggbbaa>` | The stand-in texture in a colour of its own, to tell a waiting texture from a dark one |
 | `VICTORY_INPLACE_POOL=1` | An experiment: the title's physical pages as sections the card opens, so buffers are placed on them with no copy |
 | `--console series-s` | The Series S profile: 1080p output, a softer picture |
-| `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile) |
+| `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile): 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160, and for wide screens 2560x1080, 3440x1440, 3840x1080, 5120x1440 (the title frames those itself, nothing is stretched). With `-Fsr4K` too. Not run on this PC |
+| `VICTORY_UI_RES=2560x1440` | The size the title's interface is told, for a 16:9 interface on a wide screen while the world stays wide. Not run on this PC |
+| `VICTORY_BORDERLESS=1` | The title's window without a frame, fitted to the screen and centred. Not run on this PC |
+| `VICTORY_NO_VIGNETTE=1` | Without the dark corners of the title's last pass (its shader is translated again under a name of its own; the others are not). Not run on this PC |
+| `VICTORY_AMBIENT_REFLECT=<0 to 1>` | With `VICTORY_AMBIENT`: a cap on the stand-in light's reflections, against surfaces that shine where no light is (set and empty: the pull request's value; unset: off). Not run on this PC |
+| `VICTORY_XMA_REFILL=0` | Sound streams that ran dry are not refilled, as before 2026-11-28 |
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 
 ## How to run it
@@ -371,8 +387,11 @@ Frame generation was brought to this project by **hashcat**, who ported
 
 `scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
-and `performance` selects 1920×1080. All three output 3840×2160. With
-`victory run` directly, set `VICTORY_FSR_4K` to the preset name.
+and `performance` selects 1920×1080. `native` renders at the output size
+(FSR as anti-aliasing only: the slowest) and `ultra` at 1/1.3 of it a side
+(about 2954×1662); both are from Zelbrad's pull request 2 and were not
+measured on this PC. All output 3840×2160, or the size `VICTORY_OUTPUT`
+names. With `victory run` directly, set `VICTORY_FSR_4K` to the preset name.
 The log reports the provider at context creation and the actual input and
 output sizes at the first successful temporal dispatch. The title profile
 and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).
@@ -451,6 +470,10 @@ here.
   physical memory in files, keyboard and mouse as the pad, the panel's fix for
   hybrid processors, descriptor slots given back together, tearing. Taken by
   hand, each behind its switch.
+  [Pull request 2](https://github.com/MTrv0/VIctory-AMD-UM/pull/2): the sea
+  bed's draws, the sound that cut out, the FSR presets `native` and `ultra`,
+  wide screens, the window without a frame, the interface's size and the
+  vignette switch.
 - **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** and
   VIctory-NVIDIA again (2026-11-28): the fix that lets small texture blocks
   run, the sweep of unmapped texture copies, rays that miss unbuilt structures,

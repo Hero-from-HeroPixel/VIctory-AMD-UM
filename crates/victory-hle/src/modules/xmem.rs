@@ -624,6 +624,52 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last given while they fit the title's 21 bits (as before), then the
+    /// lowest run of `n` freed ones. `None` if there is no such run.
+    ///
+    /// Ported from RAZDA4A-XEN (06c48b5): the numbers only counted up, so a
+    /// session that allocated and freed more than 124 GiB of pages in all
+    /// would have been given numbers the title cannot keep.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES)?;
+        let end = self.next_page.checked_add(len);
+        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
+
+/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
+/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
+/// (sorted).
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
 /// Where the title sees its pages: [`Physical::views`] the other way.
 /// Locked apart from them, and only for a moment ([`PAGES`]).
 #[derive(Default)]
@@ -710,8 +756,8 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -981,8 +1027,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         "XMemAllocatePhysicalPages"
     );
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        // The title keeps 21 bits of a number (`FRAMES`). The sections go
+        // with `sections`.
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    };
     let mut number = first;
     for section in &sections {
         for index in 0..section.pages {
@@ -2672,6 +2725,25 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn page_numbers_are_reused_once_the_titles_bits_run_out() {
+        // The lowest run of free numbers, FRAMES apart.
+        assert_eq!(free_run(Vec::<usize>::new(), 4 * FRAMES), Some(FIRST_PAGE));
+        // One page in use at the start: the run begins after it.
+        assert_eq!(free_run([FIRST_PAGE], 2 * FRAMES), Some(FIRST_PAGE + FRAMES));
+        // A hole too small for the run is passed over; one that fits is used.
+        let used = [FIRST_PAGE, FIRST_PAGE + 2 * FRAMES];
+        assert_eq!(free_run(used, 2 * FRAMES), Some(FIRST_PAGE + 3 * FRAMES));
+        assert_eq!(free_run(used, FRAMES), Some(FIRST_PAGE + FRAMES));
+        // Nothing fits.
+        assert_eq!(free_run([FIRST_PAGE], PAGE_LIMIT), None);
+        // Counted up while the numbers fit, then freed ones given again.
+        let mut pages = Pages { next_page: PAGE_LIMIT - 2 * FRAMES, pages: HashMap::new() };
+        assert_eq!(pages.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(pages.next_page, PAGE_LIMIT);
+        assert_eq!(pages.take(3), Some(FIRST_PAGE));
     }
 
     #[test]

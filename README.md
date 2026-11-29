@@ -303,6 +303,7 @@ is read.
 | `VICTORY_PORT_RT=1` (set with `-RayTracing`) | With ray tracing every second frame waited 40 to 49 ms for the card; without that wait the frames come evenly (a tenth of them over 93 to 115 ms where it was 144 to 166; the mean frame 92 ms where it was 95) (`0`: as before) |
 | `VICTORY_BVH_MISS=1` (set without `-RayTracing`) | The title's rays miss while the ray-tracing structures are not built, instead of walking unbuilt memory: ends the purple plants and bluish shade |
 | `VICTORY_FILE_PHYSICAL=1` | The title's physical memory in temporary files instead of the page file (about 4 GB; `VICTORY_FILE_PHYSICAL_DIR` says where). It runs; what it saves is not measured yet |
+| `VICTORY_MEMORY_OWNED=1` | With `-RayTracing`: the arenas of title memory by address (64 MiB each, 18 to 21 of them) are written by the layer alone, and it tells the write journal what it wrote, so the kernel is not asked about them for every list. Ported from VIctory-NVIDIA, where a code comment puts the asking at 6.5 to 11 ms of the submitting thread on an i7-13700K. Off here until a run shows it (a write left untold would show as stale ray-tracing structures); not measured on this tree |
 | `VICTORY_KBM_PC=1` | Keyboard and mouse as the pad: W A S D, F2 or the key left of 1 locks the mouse for looking, Esc or P frees it, left button fire, right button aim |
 | `VICTORY_ALLOW_TEARING=1`, `VICTORY_VSYNC=0` or `1` | Presents that may tear; the interval of every present |
 | `VICTORY_POOL_STATS=1` | The textures in blocks counted by the size of their pieces |

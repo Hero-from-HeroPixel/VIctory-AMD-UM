@@ -103,6 +103,70 @@ fn is_miss(container: &[u8]) -> bool {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Where the resolve the open world binds (34fb51b8a0312e82) has, by a
+/// reading of its program elsewhere, the scene's depth: it reads only the
+/// second channel of the view at [`DEPTH`] (the stencil plane) and tests the
+/// view here against 0 for the sky. Taking the stencil plane for depth puts
+/// every point far away, so the creases are never shaded and the estimate
+/// weighs every cell alike.
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
+
+/// The resolve's view the passes read depth from: [`TRUE_DEPTH`] with
+/// `VICTORY_AMBIENT_TRUE_DEPTH=1`, else [`DEPTH`] as before. Off while it is
+/// tried: it changes the picture (the creases' shade starts to act).
+pub(crate) fn depth_at() -> (u8, u32) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_AMBIENT_TRUE_DEPTH") {
+        return depth_for(on);
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    depth_for(*ON.get_or_init(|| std::env::var("VICTORY_AMBIENT_TRUE_DEPTH").is_ok_and(|v| v.trim() == "1")))
+}
+
+fn depth_for(true_depth: bool) -> (u8, u32) {
+    if true_depth { TRUE_DEPTH } else { DEPTH }
+}
+
+/// Whether a shader view of the host format `format`, dimension `dimension`
+/// and plane `plane` (words 0, 1 and 6 of a 2D view's description) shows a
+/// depth-stencil texture's stencil plane (X32_TYPELESS_G8X24_UINT,
+/// X24_TYPELESS_G8_UINT, or plane 1 of a 2D view).
+#[cfg(any(test, feature = "diagnostics"))]
+fn stencil_plane(format: u32, dimension: u32, plane: u32) -> bool {
+    matches!(format, 22 | 47) || (dimension == 4 && plane == 1)
+}
+
+/// Diagnostics: once a run, what the resolve's tables hold at [`DEPTH`] and
+/// at [`TRUE_DEPTH`] (the host format, the dimension and plane of the view),
+/// so that one run says which of the two is the stencil plane. `at`: the
+/// view at a place of the program's tables, if it has one now.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_depth_views(at: impl Fn((u8, u32)) -> Option<crate::descriptor::View>) {
+    use crate::descriptor::View;
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.load(AtomicOrdering::Relaxed) {
+        return;
+    }
+    let describe = |place: (u8, u32)| {
+        let view = at(place)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        Some(match view {
+            View::Shader(_, Some(d)) => {
+                let (format, plane) = (crate::resource::pc_format(d[0]), if d[1] == 4 { d[6] } else { 0 });
+                let stencil = if stencil_plane(format, d[1], plane) { " (a stencil plane)" } else { "" };
+                format!("format {format} dimension {} plane {plane}{stencil}", d[1])
+            }
+            View::Shader(_, None) => "the resource's own view".to_string(),
+            _ => "no shader view".to_string(),
+        })
+    };
+    let (Some(depth), Some(true_depth)) = (describe(DEPTH), describe(TRUE_DEPTH)) else {
+        return;
+    };
+    if !DONE.swap(true, AtomicOrdering::Relaxed) {
+        tracing::info!(at = ?DEPTH, %depth, true_at = ?TRUE_DEPTH, %true_depth, used = ?depth_at(), "stand-in for the indirect light: the resolve's views of depth (once)");
+    }
+}
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -1024,6 +1088,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The resolve's depth place: the old one unless the switch is on, and
+    /// the two named apart from what their views show.
+    #[test]
+    fn the_resolve_reads_its_true_depth_only_when_asked() {
+        assert_eq!(depth_for(false), (0, 464));
+        assert_eq!(depth_for(true), (0, 688));
+        // X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT, plane 1 of a 2D view.
+        assert!(stencil_plane(47, 4, 0));
+        assert!(stencil_plane(22, 4, 0));
+        assert!(stencil_plane(41, 4, 1));
+        // R32_FLOAT and R24_UNORM_X8_TYPELESS at plane 0; a plane 1 that is no 2D view.
+        assert!(!stencil_plane(41, 4, 0));
+        assert!(!stencil_plane(46, 4, 0));
+        assert!(!stencil_plane(41, 5, 1));
+    }
 
     #[test]
     fn settings() {

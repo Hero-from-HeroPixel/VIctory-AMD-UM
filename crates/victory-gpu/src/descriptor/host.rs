@@ -404,6 +404,111 @@ fn begun_before(view: &View) -> Option<u64> {
     crate::pool::begun_before(texture)
 }
 
+/// Whether a slot shown late ([`show_new_later`]) is made from its new view
+/// only once an upload of title memory into the texture has run
+/// (`VICTORY_FLIP_AFTER_UPLOAD=1`; off: as before; A/B-able).
+///
+/// [`show_new_later`] waits for the submissions begun when the host texture
+/// was made, not for its upload. A slot the title writes outside a draw
+/// makes the host copy of a placed texture at once ([`begun_before`]), and
+/// its upload comes only when the pass over textures picked by index
+/// reaches the slot, which in a streaming backlog is many frames on. The
+/// slot was made when those submissions had run and showed a host texture
+/// nothing had been put in yet: zeros or a block's leftovers, a black
+/// surface until the pass came. Here it goes on showing what it showed (its
+/// older texture or the neutral one) until the upload has run, at most
+/// [`flip_wait_ms`], and then the new view as before. Only later: no slot
+/// shows a texture sooner than before.
+pub(crate) fn flip_after_upload() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FLIP_AFTER_UPLOAD") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLIP_AFTER_UPLOAD").is_some_and(|v| v != "0"))
+}
+
+/// How long a slot waits for its texture's upload at most
+/// ([`flip_after_upload`]): `VICTORY_FLIP_WAIT_MS`, 8000 by default. A
+/// texture whose upload never comes is shown as it is after that, so no
+/// slot is held for ever.
+fn flip_wait_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_FLIP_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8000)
+    })
+}
+
+/// Whether a slot with a texture's host copy in the state `copy` waits for
+/// its upload ([`flip_after_upload`]): `copy` is (whether the copy takes its
+/// contents from title memory and nothing else, whether an upload into it
+/// has run). A host copy not made (`None`) is no reason to wait: making the
+/// slot makes it, and the sweep may have let it go.
+fn waits_for_upload(copy: Option<(bool, bool)>) -> bool {
+    matches!(copy, Some((true, false)))
+}
+
+/// What a held slot of [`texture_slots_flip`](HostHeap::texture_slots_flip)
+/// does: `waits`, its texture is not filled yet ([`waits_for_upload`]);
+/// `waited_ms`, since it was asked. Some(true): made now, at the end of
+/// the longest wait; Some(false): made now; None: held to the next pass.
+fn flip_release(waits: bool, waited_ms: u64, most_ms: u64) -> Option<bool> {
+    if !waits {
+        Some(false)
+    } else if waited_ms >= most_ms {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The title texture `view` shows, without making its resource or host
+/// copy, and without counting as a use of either.
+fn shown_resource(view: &View) -> Option<crate::object::This> {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::placed_made(address, resource)
+        }
+        View::Shader(r, _) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+            Some(*r as crate::object::This)
+        }
+        _ => None,
+    }
+}
+
+/// [`waits_for_upload`] of the texture `view` shows, with the submissions
+/// finished up to `finished`. A texture the host writes, or an alias of
+/// one, is filled by the card, never by an upload: it never waits.
+fn texture_not_filled_yet(view: &View, finished: u64) -> bool {
+    let Some(resource) = shown_resource(view) else {
+        return false;
+    };
+    let copy = crate::resource::copy_filled(resource, finished).map(|(filled, ran)| {
+        let own = filled && !crate::texture::host_wrote(resource as usize) && crate::resource::alias_of(resource).is_none();
+        (own, ran)
+    });
+    waits_for_upload(copy)
+}
+
+/// Since the start: passes over the slots shown late that found one still
+/// waiting for its upload ([`flip_after_upload`]), slots routed to wait
+/// that would have been made at once, and those shown after the longest
+/// wait without one.
+static UPLOAD_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the pass over textures picked by index uploads into a host copy
+/// that is made already although the card has no room for new ones
+/// (`VICTORY_UPLOAD_MADE_WHEN_FULL`, on with [`flip_after_upload`]; 0: only
+/// a slot made from that view, as before). Uploading into a host copy that
+/// is there takes none of the card's memory; a slot that waits for its
+/// upload is not made from its view, and refused on a full card it would
+/// wait for nothing until [`flip_wait_ms`].
+pub(crate) fn upload_made_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    flip_after_upload() && *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_MADE_WHEN_FULL").is_none_or(|v| v != "0"))
+}
+
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
@@ -556,6 +661,11 @@ pub(crate) fn flip_now() {
 /// Since the start: slots made from their new view after its upload had run,
 /// and those the title had written again by then.
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Slots left showing another texture after their swap was lost
+/// (`VICTORY_KEPT_SWEEP`).
+mod kept;
+pub(crate) use kept::kept_line;
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
@@ -1750,6 +1860,74 @@ pub(crate) fn uint16_components(view: &View) -> Option<u8> {
     }
 }
 
+/// The unsigned integer format with the layout of a 16-bit float or
+/// signed integer format (one, two or four channels), if `format` is one.
+pub(crate) fn half_format(format: u32) -> Option<u32> {
+    match format {
+        // R16G16B16A16_FLOAT and _SINT: R16G16B16A16_UINT.
+        10 | 14 => Some(12),
+        // R16G16_FLOAT and _SINT: R16G16_UINT.
+        34 | 38 => Some(36),
+        // R16_FLOAT and _SINT: R16_UINT.
+        54 | 59 => Some(57),
+        _ => None,
+    }
+}
+
+/// `view` as a shader is shown it where it moves a buffer's 16-bit
+/// channels as unsigned integers
+/// (`victory_shader::emit::HostShader::half_views`): a buffer view in a
+/// 16-bit float or signed format, in the unsigned format of the same
+/// layout, through which every 16-bit pattern is read and stored as it is.
+/// `None` for every other view: the title's own serves (an unsigned one
+/// already carries the bits; a texture can only be viewed in the formats it
+/// was made for).
+pub(crate) fn half_view(view: &View) -> Option<View> {
+    // Buffer views: dimension 1 in the title's description of either kind.
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(resource, Some(desc)) if desc[1] == BUFFER => {
+            let mut desc = *desc;
+            desc[0] = half_format(desc[0])?;
+            Some(View::Shader(*resource, Some(desc)))
+        }
+        View::Unordered(resource, counter, Some(desc)) if desc[1] == BUFFER => {
+            let mut desc = *desc;
+            desc[0] = half_format(desc[0])?;
+            Some(View::Unordered(*resource, *counter, Some(desc)))
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => {
+            let mut desc = *desc;
+            desc[0] = half_format(desc[0])?;
+            Some(View::Placed(*unordered, *resource, desc))
+        }
+        _ => None,
+    }
+}
+
+/// The format of `view`, a buffer view through which a shader moves 16-bit
+/// channels as unsigned integers
+/// (`victory_shader::emit::HostShader::half_views`), if those integers are
+/// not what the console gives: a format of wider channels, a normalised one
+/// or a signed 8-bit one, whose values the console converts to and from
+/// halves. `None` for the formats the integers serve exactly (16 bits a
+/// channel of any kind, through [`half_view`] where needed, and unsigned
+/// channels of fewer bits; the title's are 16-bit unsigned) and for any
+/// other view.
+pub(crate) fn half_inexact(view: &View) -> Option<u32> {
+    // Buffer views: dimension 1 in the title's description of either kind.
+    const BUFFER: u32 = 1;
+    // R16G16B16A16, R16G16 and R16 (float, unsigned, signed), then
+    // R10G10B10A2, R8G8B8A8, R8G8 and R8 unsigned.
+    const EXACT: [u32; 13] = [10, 12, 14, 34, 36, 38, 54, 57, 59, 25, 30, 50, 62];
+    let format = match view {
+        View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] == BUFFER => desc[0],
+        View::Placed(_, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => desc[0],
+        _ => return None,
+    };
+    (!EXACT.contains(&format)).then_some(format)
+}
+
 /// Whether a buffer view that begins `offset` bytes into its host copy begins
 /// where no host view can: raw views begin on 16 bytes, others on a multiple
 /// of their elements (`stride` of a structured one, which is made raw where it
@@ -2596,6 +2774,18 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
+    /// Whether the texture the record at `handle` views has its host copy
+    /// made already, filled from title memory ([`upload_made_when_full`]):
+    /// one a slot may wait for, whose upload costs the card nothing more.
+    pub(crate) fn texture_slot_copy_made(&self, handle: u64) -> bool {
+        upload_made_when_full()
+            && super::view(handle)
+                .as_ref()
+                .and_then(shown_resource)
+                .and_then(|resource| crate::resource::copy_filled(resource, 0))
+                .is_some_and(|(filled, _)| filled)
+    }
+
     /// The view the title has at `handle` for slot `index` now, and its
     /// record's key, for a draw of the title's bake that checks its
     /// sources (`draw.rs` `bring_bake_sources`). Nothing about the host
@@ -2808,10 +2998,13 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-            });
+            let other = old.as_ref().map(|old| kin(old, &view));
+            let kept = other.is_some_and(|kin| kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown()));
+            if shown != 0 && kept && matches!(other, Some(Kin::Moved | Kin::Other)) {
+                // It goes on showing another texture: until a flip, which
+                // may never come (`kept`).
+                self.hold(index, handle, key);
+            }
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -2873,10 +3066,68 @@ impl HostHeap {
         });
     }
 
+    /// Of the slots shown late that are `ready` to be made, those whose
+    /// texture no upload has filled yet go back to wait and go on showing
+    /// what they show ([`flip_after_upload`]); they stay held back from
+    /// [`HostHeap::mirror`] too (in [`NEW_PENDING`]). Returns the rest.
+    /// What is held is the slot's record and key: no texture is kept alive
+    /// by it beyond what the slot showed already.
+    fn held_for_upload(&self, ready: Vec<Flip>, finished: u64) -> Vec<Flip> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = crate::host::now_ms();
+        let (ready, held): (Vec<Flip>, Vec<Flip>) = ready.into_iter().partition(|f| {
+            // A slot not shown late, or written again since: as before.
+            if f.late.is_none() || f.key == 0 || record_key(f.handle) != f.key {
+                return true;
+            }
+            let Some(view) = view_at(f.key as u32, (f.key >> 32) as u32) else {
+                return true;
+            };
+            let waits = texture_not_filled_yet(&view, finished);
+            match flip_release(waits, now.saturating_sub(f.asked), flip_wait_ms()) {
+                Some(longest) => {
+                    UPLOAD_WAITS[2].fetch_add(u64::from(longest), Relaxed);
+                    true
+                }
+                None => false,
+            }
+        });
+        if !held.is_empty() {
+            let n = UPLOAD_WAITS[0].fetch_add(held.len() as u64, Relaxed) + held.len() as u64;
+            if n < held.len() as u64 * 2 || n / 20_000 != (n - held.len() as u64) / 20_000 {
+                tracing::info!(
+                    "slots shown late that waited for their texture's upload before showing it (VICTORY_FLIP_AFTER_UPLOAD=1), since the start: {n} looks that found the upload not run yet, {} slots that would have been made at once from a texture nothing was put in, {} shown after {} ms without an upload",
+                    UPLOAD_WAITS[1].load(Relaxed),
+                    UPLOAD_WAITS[2].load(Relaxed),
+                    flip_wait_ms()
+                );
+            }
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
+        }
+        ready
+    }
+
+    /// For [`HostHeap::mirror`]: the submissions begun now, if a slot written
+    /// outside a draw (not `for_draw`) with `view` would be made at once from
+    /// a host copy no upload has filled yet ([`flip_after_upload`]): it is
+    /// then shown late, as a texture made a moment ago is.
+    fn made_unfilled(&self, view: &View, for_draw: bool) -> Option<u64> {
+        if for_draw || !flip_after_upload() {
+            return None;
+        }
+        let (begun, finished) = crate::host::submissions();
+        let wait = texture_not_filled_yet(view, finished);
+        if wait {
+            UPLOAD_WAITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        wait.then_some(begun)
+    }
+
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        self.sweep_kept();
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2889,6 +3140,7 @@ impl HostHeap {
             *flips = wait;
             ready
         };
+        let ready = if flip_after_upload() { self.held_for_upload(ready, finished) } else { ready };
         {
             let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.is_empty() {
@@ -2913,6 +3165,7 @@ impl HostHeap {
             let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
+                kept::flip_lost(f.heap, f.index, f.key, "its record was written again or went");
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
@@ -2923,10 +3176,15 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    kept::flip_lost(f.heap, f.index, f.key, "its memory was unmapped by the swap");
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let made = make(&view, self.at(f.index));
+            if made.is_none() {
+                kept::flip_unmade(f.heap, f.index, f.key);
+            }
+            if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -3952,6 +4210,13 @@ impl HostHeap {
                     let kept = crate::resource::room_lately() && kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
+                        // Until the texture pass makes the new one, which
+                        // may not be soon (`kept`). (Not one of another
+                        // size: the same texture streamed, whose smaller one
+                        // may stand for it while the card is full.)
+                        if matches!(kin, Kin::Moved | Kin::Other) {
+                            self.hold(index, handle, key);
+                        }
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -3962,11 +4227,15 @@ impl HostHeap {
             // read this slot by index, and must not find it ([`show_new_later`]).
             // The slot shows what it showed (or the neutral texture), and the
             // new view when they have all run.
+            // And one written outside a draw whose host copy no upload has
+            // filled yet ([`flip_after_upload`]; a draw's list carries the
+            // upload before the draw): made now it reads nothing until the
+            // pass over textures picked by index uploads it.
             if !later
                 && !self.sampler
                 && show_new_later()
                 && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
+                && let Some(after) = begun_before(&view).or_else(|| self.made_unfilled(&view, for_draw))
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
@@ -3977,10 +4246,12 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-                });
+                let other = old.as_ref().map(|old| kin(old, &view));
+                let kept = other.is_some_and(|kin| kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown()));
+                if shown != 0 && kept && matches!(other, Some(Kin::Moved | Kin::Other)) {
+                    // Another texture until the flip below (`kept`).
+                    self.hold(index, handle, key);
+                }
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -5088,6 +5359,21 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // A view the title placed over a texture shaders write, in a
+            // format that texture was made castable to: of that texture
+            // itself, which holds what they wrote (`crate::resource::cast`;
+            // `draw.rs` `readable` puts it in a read state).
+            if let Some((source, format)) = crate::resource::cast::slot(resource, desc.map(|d| d[0])) {
+                let mut desc = desc.as_ref().map(srv_desc);
+                if let Some(desc) = &mut desc {
+                    desc.Format = DXGI_FORMAT(format as i32);
+                }
+                // SAFETY: a live texture of the view's shape and a slot of
+                // our heap; the format is the texture's own or one it was
+                // made castable to.
+                unsafe { device.CreateShaderResourceView(&source.texture, desc.as_ref().map(std::ptr::from_ref), at) };
+                return Some(Some(source.texture.clone()));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
@@ -5928,6 +6214,75 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot shown late waits only for a host copy the title fills that no
+    /// upload has filled yet; one not made, one the host writes or one
+    /// filled already is made at once.
+    #[test]
+    fn a_slot_waits_only_for_a_title_texture_not_uploaded_yet() {
+        assert!(waits_for_upload(Some((true, false))));
+        assert!(!waits_for_upload(Some((true, true))));
+        assert!(!waits_for_upload(Some((false, false))));
+        assert!(!waits_for_upload(None));
+    }
+
+    /// A 16-bit float or signed buffer view at a place a shader moves halves
+    /// through is shown as the unsigned format of the same layout, of every
+    /// kind of view; an unsigned one, a texture and other formats are not;
+    /// a wider or normalised format is named as one whose values the console
+    /// converts.
+    #[test]
+    fn half_views_are_the_unsigned_twins_of_16_bit_buffer_views() {
+        for (float, twin) in [(10, 12), (14, 12), (34, 36), (38, 36), (54, 57), (59, 57)] {
+            assert_eq!(half_format(float), Some(twin));
+        }
+        for format in [12, 36, 57, 2, 28, 0] {
+            assert_eq!(half_format(format), None, "format {format}");
+        }
+        let desc = |format: u32, dimension: u32| -> [u32; 10] { [format, dimension, 5768, 0, 0, 0, 64, 0, 0, 0] };
+        let shown = |view: View| match half_view(&view)? {
+            View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) => Some(d[0]),
+            View::Placed(_, _, d) => Some(d[0]),
+            _ => None,
+        };
+        assert_eq!(shown(View::Shader(7, Some(desc(10, 1)))), Some(12));
+        assert_eq!(shown(View::Unordered(7, 0, Some(desc(54, 1)))), Some(57));
+        assert_eq!(shown(View::Shader(7, Some(desc(12, 1)))), None, "unsigned already");
+        assert_eq!(shown(View::Shader(7, Some(desc(10, 4)))), None, "a texture");
+        assert_eq!(shown(View::Shader(7, None)), None, "the resource's own");
+        let buffer = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut placed = [0u32; 16];
+        placed[..10].copy_from_slice(&desc(34, 1));
+        assert_eq!(shown(View::Placed(true, buffer, placed)), Some(36));
+        let texture = [4, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        assert_eq!(shown(View::Placed(false, texture, placed)), None, "placed texture memory");
+        // The twin keeps the rest of the view.
+        let Some(View::Shader(7, Some(d))) = half_view(&View::Shader(7, Some(desc(14, 1)))) else {
+            panic!("a twin");
+        };
+        assert_eq!(d[1..], desc(14, 1)[1..]);
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(10, 1)))), None);
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(57, 1)))), None);
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(11, 1)))), Some(11), "R16G16B16A16_UNORM");
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(2, 1)))), Some(2), "R32G32B32A32_FLOAT");
+        assert_eq!(half_inexact(&View::Shader(7, Some(desc(11, 4)))), None, "a texture");
+    }
+
+    /// A held slot is made as soon as its texture is filled, and at the end
+    /// of the longest wait whether it is or not (counted then): never held
+    /// for ever.
+    #[test]
+    fn a_held_slot_is_made_once_filled_or_after_the_longest_wait() {
+        let most = 8000;
+        assert_eq!(flip_release(false, 0, most), Some(false));
+        assert_eq!(flip_release(false, 60_000, most), Some(false));
+        assert_eq!(flip_release(true, 0, most), None);
+        assert_eq!(flip_release(true, most - 1, most), None);
+        assert_eq!(flip_release(true, most, most), Some(true));
+        assert_eq!(flip_release(true, u64::MAX, most), Some(true));
+        // No wait at all: made at once.
+        assert_eq!(flip_release(true, 0, 0), Some(true));
+    }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in

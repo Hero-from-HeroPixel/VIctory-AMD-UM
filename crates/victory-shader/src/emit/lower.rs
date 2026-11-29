@@ -26,6 +26,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 #[path = "round16.rs"]
 mod round16;
+/// Format loads that move 16-bit halves without the d16 form, a child
+/// module so it shares the emitter's state.
+#[path = "halves.rs"]
+mod halves;
 
 type Why = &'static str;
 
@@ -59,6 +63,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// The title's views the code writes through.
     pub written: super::Written,
+    /// See [`super::HostShader::half_views`].
+    pub half_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -377,6 +383,11 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Table descriptors read or written sixteen bits a channel
+    /// ([`super::HostShader::half_views`]): root parameter, dword offset.
+    half_views: std::collections::BTreeSet<(u8, u32)>,
+    /// [`Self::places_read_as_halves`], found before the code is lowered.
+    halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -519,6 +530,8 @@ enum MaskData {
 
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
+/// A lane test of a constant mask where host lanes are not the console's.
+pub(super) const CONSTANT_MASK: Why = "a constant lane mask";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
@@ -2209,6 +2222,8 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            half_views: Default::default(),
+            halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -2923,6 +2938,9 @@ impl<'a> Lower<'a> {
             }
         }
         self.find_coherent();
+        if super::half_views_here() {
+            self.halves_only = self.places_read_as_halves();
+        }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -3022,7 +3040,9 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         // (Before `finish`: its clean-up may drop a write, never add one.)
         let written = self.s.written.clone();
+        let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         Ok(Lowered {
+            half_views,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -4873,7 +4893,7 @@ impl<'a> Lower<'a> {
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
             Atom::Opaque(_) => Err("an opaque lane mask"),
-            Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Constant(_) => Err(CONSTANT_MASK),
         }
     }
 
@@ -7447,7 +7467,16 @@ impl<'a> Lower<'a> {
                 let props = if un.starts_with("buffer_load_format")
                     || un.starts_with("buffer_store_format")
                 {
-                    (10 | u, 0x409)
+                    // (Unsigned integers where the access moves halves.)
+                    let halves = super::half_views_here()
+                        && self
+                            .table_place(&Source::Loaded { load: site, first })
+                            .is_some_and(|p| {
+                                un.contains("_format_d16_")
+                                    || (self.halves_only.contains(&p)
+                                        && self.format_load_read_as_halves(ui))
+                            });
+                    (10 | u, if halves { 0x405 } else { 0x409 })
                 } else if !counted
                     && *idxen
                     && format.is_none()
@@ -8201,6 +8230,22 @@ impl<'a> Lower<'a> {
             .find(|u| u.user_data == rp.user_data)
             .map(|u| u.kind);
         (kind == Some(ResourceType::Uav)).then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
+    }
+
+    /// The table descriptor `src` is, as (root parameter, dword in the
+    /// table), when the code loads it from a fixed place in a table: the
+    /// load's own place, not the start of the range its used-resource
+    /// entry describes (a range of several descriptors starts before most
+    /// of them). `None` for a descriptor picked at run time, built in the
+    /// code or chosen by control flow.
+    fn table_place(&self, src: &Source) -> Option<(u8, u32)> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let a = self.scalar.get(load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        (rp.root == RootType::Table && a.dynamic.is_none())
+            .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
@@ -12839,6 +12884,20 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
+        // Sixteen bits a channel through a view of a table: the bits go as
+        // they are, as unsigned integers, and the host is told, which shows
+        // the shader a 16-bit float view there as its unsigned twin
+        // ([`super::HostShader::half_views`]). A format load of whole dwords
+        // whose every use reads one half of a result as a half float moves
+        // 16-bit integers too (the head program's reads of the face
+        // network's output), where every access through its view does
+        // ([`Self::places_read_as_halves`]). (Not a `tbuffer` load: its
+        // format is the instruction's, read from raw bytes whatever the
+        // view's is.)
+        let place = (typed && format.is_none() && super::half_views_here())
+            .then(|| self.table_place(src))
+            .flatten()
+            .filter(|p| d16 || (self.halves_only.contains(p) && self.format_load_read_as_halves(inst)));
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
@@ -13088,7 +13147,14 @@ impl<'a> Lower<'a> {
         // for them (`super::translate_table_uint16`): an integer handle of
         // that many channels, its d16 data the integers as they are.
         let uint16 = if typed && d16 { self.table_uint16(src) } else { None };
-        let typed_props = uint16.map_or(0x409, |n| (n << 8) | 5);
+        // Else halves through a table place (`place` above): four unsigned
+        // integers. Either way the integers as they are (`int16`).
+        let halves = place.is_some() && uint16.is_none();
+        if halves && let Some(place) = place {
+            self.half_views.insert(place);
+        }
+        let int16 = halves || uint16.is_some();
+        let typed_props = uint16.map_or(if halves { 0x405 } else { 0x409 }, |n| (n << 8) | 5);
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
@@ -13100,8 +13166,8 @@ impl<'a> Lower<'a> {
                 // network keeps its halves in UINT views; its output was
                 // noise). shortcut: that is known of the views a program
                 // picks from the heap, not of those in its tables (but for
-                // `uint16` above); and the handle stays a float one, whose
-                // bits the drivers pass.
+                // `int16` above: halves at a table place, or `uint16`); and
+                // the handle stays a float one, whose bits the drivers pass.
                 let integer = if typed { self.integer_view(src)? } else { None };
                 let mut wide = Vec::new();
                 for k in 0..count {
@@ -13110,7 +13176,7 @@ impl<'a> Lower<'a> {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
                     }
-                    if uint16.is_some() {
+                    if int16 {
                         let low = self.s.m.i32(0xFFFF);
                         wide.push(self.s.m.bin(c, Bin::And, x, low));
                         continue;
@@ -13141,7 +13207,7 @@ impl<'a> Lower<'a> {
                 }
                 args.push(self.handle(site, src, false, (10 | u, typed_props))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                if uint16.is_some() {
+                if int16 {
                     args.extend(vals);
                     (69, "bufferStore.i32")
                 } else {
@@ -13211,7 +13277,7 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (10 | u, typed_props))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            let (name, ret) = if uint16.is_some() {
+            let (name, ret) = if int16 {
                 let i32t = self.s.t.i32;
                 ("bufferLoad.i32", self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]))
             } else {
@@ -13267,16 +13333,18 @@ impl<'a> Lower<'a> {
             return Err("a buffer result");
         };
         if d16 {
-            // Two f16 channels per VGPR (an odd last high half 0); the low
-            // 16 bits of an integer view's (see the stores above).
-            let integer = if typed && uint16.is_none() { self.integer_view(src)? } else { None };
+            // Two f16 channels per VGPR (an odd last high half 0); through
+            // an integer handle (`int16`) the 16 bits of each as they are;
+            // the low 16 bits of an integer view's the program picks from
+            // the heap (see the stores above).
+            let integer = if typed && !int16 { self.integer_view(src)? } else { None };
             let k16 = self.s.m.i32(16);
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
-                    let mut h = if uint16.is_some() {
+                    let mut h = if int16 {
                         // An integer already: its low 16 bits.
                         let low = self.s.m.i32(0xFFFF);
                         self.s.m.bin(c, Bin::And, f, low)
@@ -13304,7 +13372,8 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
+            // (Integers already where the load moved halves.)
+            let x = if int16 { x } else { self.as_int(x) };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -13324,7 +13393,16 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            if !(e.done && self.s.pixel) {
+            // A pixel's colour export before its last one, under the same EXEC: the lanes
+            // outside it are killed at the last one (a lane of a live quad that runs on as a
+            // helper gets here too, [`crate::structure`]).
+            let same_as_done = self.s.pixel
+                && !e.done
+                && (i + 1..self.x.p.blocks[b].insts.len()).any(|k| {
+                    self.exports.get(&(b, k)).is_some_and(|d| d.done)
+                        && self.x.st.guards[b][k] == self.x.st.guards[b][i]
+                });
+            if !(e.done && self.s.pixel || same_as_done) {
                 return Err("a conditional export");
             }
             let t = self.s.m.bool(true);
@@ -14827,6 +14905,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 written: Default::default(),
+                half_views: Vec::new(),
             }
         };
 

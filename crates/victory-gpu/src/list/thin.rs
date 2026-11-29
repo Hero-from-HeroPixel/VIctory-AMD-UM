@@ -171,6 +171,53 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Since the last line, of recordings translated to their end: those that
+/// were still being translated when the title submitted them, the
+/// microseconds from the submit to their end (summed, and the most), and
+/// the most microseconds one recording took to translate (one thread at a
+/// time: a long list is a chain no number of threads shortens).
+static LATE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A recording took `busy` microseconds to translate and was submitted at
+/// `submitted` (0: not yet); it is translated now.
+fn late(busy: u64, submitted: u64) {
+    LATE[3].fetch_max(busy, Relaxed);
+    if submitted == 0 {
+        return;
+    }
+    let after = crate::host::now_us().saturating_sub(submitted);
+    LATE[0].fetch_add(1, Relaxed);
+    LATE[1].fetch_add(after, Relaxed);
+    LATE[2].fetch_max(after, Relaxed);
+}
+
+/// Threads that translate lists, when `VICTORY_THIN_THREADS` does not say:
+/// 8, as measured since `VICTORY_THIN` came in; and as many as the switch
+/// [`more`] adds: two thirds of the logical processors, 8 to 16 (10 on a
+/// processor of 16).
+const THREADS: usize = 8;
+fn threads_with_more(processors: usize) -> usize {
+    (processors * 2 / 3).clamp(THREADS, 16)
+}
+
+/// Whether the threads past [`THREADS`] translate too (`VICTORY_THIN_MORE=1`;
+/// off unless set; `VICTORY_AB` can flip it while the title runs). Why: the
+/// submitting thread waits for every list of a submission to be translated,
+/// and eight threads may be what a frame stands at when many lists are
+/// ready at once ("at lists not translated yet" on the submitting thread's
+/// frame line, against the lateness on [`line`]'s). A recording is still
+/// translated by one thread at a time, in order, so what can go wrong is
+/// only what eight threads could do too; the extra threads compete with the
+/// title's for the processors. They are made either way (with the switch
+/// named in `VICTORY_AB` or set) and sleep while it is off.
+fn more() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_THIN_MORE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_MORE").is_some_and(|v| v != "0"))
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -185,6 +232,10 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// When the title submitted it, in microseconds (0: not yet), and the
+    /// microseconds its words took to translate so far ([`LATE`]).
+    submitted_us: AtomicU64,
+    busy_us: AtomicU64,
 }
 
 #[derive(Default)]
@@ -210,6 +261,8 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submitted_us: AtomicU64::new(0),
+            busy_us: AtomicU64::new(0),
         }
     }
 
@@ -251,11 +304,14 @@ impl Recording {
             let timed = crate::critical::call_timer();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             drop(timed);
+            let took = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(took, Relaxed);
+            let busy = self.busy_us.fetch_add(took, Relaxed) + took;
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
+                late(busy, self.submitted_us.load(Relaxed));
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
@@ -306,21 +362,63 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// The next recording to translate. A thread past [`THREADS`] (`extra`)
+/// gives up waiting while [`more`] is off (`None`); one it was woken for it
+/// takes all the same, so that no word to the threads is lost.
+fn next(extra: bool) -> Option<Arc<Recording>> {
+    let mut ready = held(&READY);
+    loop {
+        if let Some(r) = ready.pop_front() {
+            return Some(r);
+        }
+        if extra && !more() {
+            return None;
+        }
+        ready = if extra {
+            // (Looks at the switch again now and then.)
+            WORK.wait_timeout(ready, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            WORK.wait(ready).unwrap_or_else(|e| e.into_inner())
+        };
+    }
+}
+
+/// How many threads are made: `asked` (`VICTORY_THIN_THREADS`, 1 to 32: all
+/// of them always translate), else [`THREADS`], and up to
+/// [`threads_with_more`] if [`more`] may be on in this run (`flips`: named
+/// in `VICTORY_AB`; or set). The second: how many of them always translate.
+fn thread_counts(asked: Option<usize>, processors: usize, flips: bool, set: bool) -> (usize, usize) {
+    match asked {
+        Some(n) => {
+            let n = n.clamp(1, 32);
+            (n, n)
+        }
+        None if flips || set => (threads_with_more(processors), THREADS),
+        None => (THREADS, THREADS),
+    }
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    #[cfg(feature = "diagnostics")]
+    let flips = crate::ab::bit("VICTORY_THIN_MORE").is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let flips = false;
+    let (threads, always) = thread_counts(
+        std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()),
+        std::thread::available_parallelism().map_or(THREADS, |n| n.get()),
+        flips,
+        std::env::var_os("VICTORY_THIN_MORE").is_some_and(|v| v != "0"),
+    );
     for i in 0..threads {
+        let extra = i >= always;
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
-                let recording = {
-                    let mut ready = held(&READY);
-                    loop {
-                        match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
-                        }
-                    }
+                let Some(recording) = next(extra) else {
+                    // Off: asleep, looking at the switch now and then.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
@@ -331,7 +429,11 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(
+        threads,
+        always,
+        "list calls are written down and translated by threads of ours (VICTORY_THIN=1; the threads past `always` only with VICTORY_THIN_MORE)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -343,6 +445,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            // (Before its last words go: they may be translated at once.)
+            if let Some(r) = &front.recording {
+                r.submitted_us.store(crate::host::now_us().max(1), Relaxed);
+            }
             front.close();
             front.submitted = true;
             front.recording.clone()
@@ -363,6 +469,17 @@ pub(crate) fn line(frames: f64) {
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
+    );
+    let [late_n, late_us, late_most, longest] = [0, 1, 2, 3].map(|i| LATE[i].swap(0, Relaxed));
+    tracing::info!(
+        "lists' translation behind the title's submits (VICTORY_THIN): {:.1} lists a frame still translated after their submit, \
+         {:.2} ms after it on average, the latest {:.1} ms; the longest one list took to translate {:.1} ms (one thread at a time); \
+         more threads (VICTORY_THIN_MORE) {}",
+        late_n as f64 / frames,
+        late_us as f64 / 1e3 / late_n.max(1) as f64,
+        late_most as f64 / 1e3,
+        longest as f64 / 1e3,
+        if more() { "on" } else { "off" }
     );
 }
 
@@ -892,6 +1009,40 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn more_threads_only_when_asked_and_with_the_processors() {
+        // 16 logical processors (a 7800X3D): 10 made, 8 always at work.
+        assert_eq!(thread_counts(None, 16, true, false), (10, 8));
+        assert_eq!(thread_counts(None, 16, false, true), (10, 8));
+        assert_eq!(thread_counts(None, 16, false, false), (8, 8));
+        // 24: 16.
+        assert_eq!(thread_counts(None, 24, true, false), (16, 8));
+        // Few processors: no more than the eight.
+        assert_eq!(thread_counts(None, 8, true, false), (8, 8));
+        assert_eq!(thread_counts(None, 15, true, false), (10, 8));
+        assert_eq!(thread_counts(None, 64, true, true), (16, 8));
+        // Asked for: all of them, the switch or not.
+        assert_eq!(thread_counts(Some(12), 24, true, true), (12, 12));
+        assert_eq!(thread_counts(Some(0), 24, false, false), (1, 1));
+        assert_eq!(thread_counts(Some(99), 24, false, false), (32, 32));
+    }
+
+    /// A recording translated after its submit is counted as late, with
+    /// how long after; one not submitted only gives its translation time.
+    #[test]
+    fn lists_translated_after_their_submit_are_counted() {
+        let before = LATE.each_ref().map(|l| l.load(Relaxed));
+        late(7_000, 0);
+        assert_eq!(LATE[0].load(Relaxed), before[0], "not submitted: not late");
+        assert!(LATE[3].load(Relaxed) >= 7_000);
+        let submitted = crate::host::now_us() + 1;
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        late(10, submitted);
+        assert_eq!(LATE[0].load(Relaxed), before[0] + 1);
+        assert!(LATE[1].load(Relaxed) - before[1] >= 3_000);
+        assert!(LATE[2].load(Relaxed) >= 3_000);
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

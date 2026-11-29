@@ -123,6 +123,9 @@ pub(crate) fn heaps_waited(ns: u64, on: bool) {
     let (time, count) = if on { (HEAPS_NS_ON, HEAPS_ON) } else { (HEAPS_NS_OFF, HEAPS_OFF) };
     STATS[time].fetch_add(ns, Relaxed);
     STATS[count].fetch_add(1, Relaxed);
+    crate::threadcpu::spent(crate::threadcpu::HEAPS, ns);
+    #[cfg(feature = "diagnostics")]
+    crate::host::prepsplit::heaps_waited(ns);
 }
 
 /// Whether the switch is on, or changes in this run (`VICTORY_AB`).

@@ -615,6 +615,7 @@ fn wait(p: &Pending, frame: u64) {
     drop(held);
     let waited = started.elapsed().min(left);
     waiting.end();
+    crate::threadcpu::spent(crate::threadcpu::PIPELINES, waited.as_nanos() as u64);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

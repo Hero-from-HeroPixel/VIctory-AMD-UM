@@ -26,7 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// The encoding of entries ([`encode`]), part of the key. 3: with the views
 /// the code writes through ([`victory_shader::emit::Written`]), which entries
 /// of 2 do not have (served as they are, they would read as writing nothing).
-const FORMAT: u32 = 3;
+/// 4: with the places the code moves halves through
+/// (`victory_shader::emit::HostShader::half_views`), without which a cached
+/// translation would be bound with the title's float views.
+const FORMAT: u32 = 4;
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData, Written};
@@ -142,6 +145,23 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // So is a pixel program's killed lanes leaving at the kill
+        // (`VICTORY_LIVE_QUADS=0`): only while it is set so, so that the
+        // translations cached without it are still served without it.
+        if !victory_shader::structure::live_quads() {
+            tracing::info!("VICTORY_LIVE_QUADS=0: a pixel program's killed lanes leave at the kill, as before translator version 6");
+            bytes.extend_from_slice(b"VICTORY_LIVE_QUADS=0\0");
+        }
+        // So is 16-bit typed accesses through table places going by way of
+        // 32-bit floats (`VICTORY_HALF_VIEWS=0`): only while it is set so,
+        // so that the translations cached without it are still served
+        // without it.
+        if !victory_shader::emit::half_views() {
+            tracing::info!(
+                "VICTORY_HALF_VIEWS=0: 16-bit typed accesses through table views go by way of 32-bit floats, as before translator version 7"
+            );
+            bytes.extend_from_slice(b"VICTORY_HALF_VIEWS=0\0");
         }
         // So is the group counter for console lanes in groups of several host
         // waves (`VICTORY_THREAD_TICKET=1`): only while it is on, so that the
@@ -543,6 +563,11 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, descriptor);
     }
+    word(&mut out, s.half_views.len() as u32);
+    for &(slot, dword) in &s.half_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     out
 }
 
@@ -631,6 +656,11 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         tables,
         table_views,
     };
+    let n = r.word()? as usize;
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -643,6 +673,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_uavs,
         root_indexed_views,
         written,
+        half_views,
         },
         made_by,
     ))
@@ -685,6 +716,7 @@ mod tests {
                 tables: vec![4],
                 table_views: vec![(2, 0), (2, 7)],
             },
+            half_views: vec![(0, 8), (4, 0)],
         }
     }
 

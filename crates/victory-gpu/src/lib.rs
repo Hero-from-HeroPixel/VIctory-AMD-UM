@@ -121,6 +121,10 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod threadcpu;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod owners;
 
 #[cfg(windows)]
 pub use host::on_failure;

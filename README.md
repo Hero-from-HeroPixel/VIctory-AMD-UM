@@ -30,9 +30,9 @@ mirrored on the card, and what each copy costs.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands (2026-11-28)
+## Where it stands (2026-11-29)
 
-**After updating to this build the first start is long:** two fixes changed
+**After updating to this build the first start is long:** fixes changed
 what the shader translator writes, so every shader is translated again and the
 driver makes its pipelines anew. Leave it standing until the picture is whole
 (the frame line's "being made" reaches 0), or run `victory shaders` and
@@ -49,6 +49,12 @@ settings `scripts\play.ps1` sets.
 | Ray tracing on (`-RayTracing`), walking (9,000 draws) | about 77 ms (13 fps) in one run of 7 minutes on the night of 2026-11-28; it was 92 ms on the same route without that night's fix | 27 GB private at the start of that run, 31.8 GB at its end with 0.3 GB of commit left: at the edge of 32 GB |
 | Menus, loading screens | 33 ms (30 fps) | |
 
+**2026-11-29:** one run of 15 minutes with what `scripts\play.ps1` sets now
+(eight more settings, see "Fixed here"): 47 ms a frame at 7,300 draws in the
+median (21 fps), 9 frames in 10 under 55 ms, private bytes 26.6 GB at most.
+The run before it, on another route, had 52 ms at 7,800 draws and 27.4 GB. One
+run, not a comparison on one spot: which setting gives how much is not measured.
+
 It was 70-73 ms a frame (14 fps) on this PC with the settings of the fork it
 started from. What sets the frame is the one thread that prepares and submits
 the title's work to the card (about 40 of the 50 ms); the card is busy about
@@ -60,6 +66,42 @@ want of memory; the frame did not get shorter that day, the memory did.
 
 Fixed here:
 
+- **The frame is shorter with eight settings `scripts\play.ps1` now sets
+  (2026-11-29).** What the title writes into memory the layer guards goes
+  through the layer's own view without opening the block
+  (`VICTORY_STORE_BESIDE`, `VICTORY_COPY_BESIDE`), an asking of the write
+  watch resets only the pages it found (`VICTORY_ASK_NORESET`), renderer ports
+  6 and 7 run together (`VICTORY_PORT_GUARD`, `VICTORY_PORT_JOURNAL`), and long
+  refreshes are cut finer for the helper threads (`VICTORY_FINE_TAKE`). One
+  run of 15 minutes with all of them: 47 ms a frame at 7,300 draws where the
+  run before had 52 at 7,800, no error. Most of these were in the tree and had
+  never been run together; reading
+  [MJ26gaming/victory-rdna4-linux-rt-MJ26](https://github.com/MJ26gaming/victory-rdna4-linux-rt-MJ26),
+  which runs them, pointed at them.
+  **Not run on Linux:** that fork leaves port 6 off under Proton; start there
+  with `-More @{VICTORY_PORT_GUARD='0'}` if the title does not come up.
+- **A texture slot could go on showing another texture for the rest of a run
+  (2026-11-29).** When the swap to a slot's new texture was lost, nothing
+  looked again. Such slots are now found and made from their own texture after
+  120 frames (`VICTORY_KEPT_SWEEP=120`, set by `scripts\play.ps1`; `0` only
+  counts them): 918 in a run of 15 minutes. From the VI-BR-PORT line (edsuuu),
+  by way of MJ26gaming's fork.
+- **16-bit values read through tables move as whole numbers (2026-11-29).**
+  The fix for the faces' formula pass covered one program; 77 programs (65 of
+  the face network) read or write 16-bit values through a table the same way,
+  and all of them now move the bits unconverted (`VICTORY_HALF_VIEWS`, on; `0`
+  is as before). Faces still show wrong textures at times with it: it is not
+  all of that fault. By tippythetaidum, from the same line. Every shader is
+  translated again once (version 7).
+- **A pixel a program has discarded goes on with its neighbours (2026-11-29,
+  pull request 4, by jac4e after Serph91P's for the project this one comes
+  from).** Sums over a 2x2 block of pixels then read real neighbours: car glass
+  is right with it. It also brought a fault, see "known to be wrong"
+  (`VICTORY_LIVE_QUADS=0` is as before).
+- Smaller, 2026-11-29: a texture copy larger than the level it goes into is cut
+  to it (`VICTORY_COPY_CLIP`; it did not come up in 15 minutes here); with ray
+  tracing a page placed on the card is not sent again over what the card built
+  (`VICTORY_PLACE_TAKEN`); `VICTORY_WC_BAR=1` only for copies of 1 MiB or more.
 - **On Linux the title stayed at its first black screen (2026-11-28, night).**
   Under Proton with vkd3d-proton (an RX 7800 XT on RADV) the settings of
   `scriptsplay.ps1` never got to the intro: 13 draws a frame for three
@@ -246,8 +288,17 @@ What is known to be wrong:
   (`VICTORY_VSYNC=1`) did not end it. Not explained.
 - **A few frames of 160 to 530 ms in every run of some minutes,** which the
   frame line's mean hides; the log's `frame times:` line now counts them.
-- Faces show green or wrong textures at times: fewer since the fix of the
-  night of 2026-11-28 (see above), not none.
+- Faces, skin and tattoos show green or wrong textures at times: fewer since
+  the fix of the night of 2026-11-28, still there after the fixes of
+  2026-11-29 (see above).
+- **A black light flickers near some shop windows (since 2026-11-29).** It
+  comes with pull request 4 in two particle programs and is gone with
+  `-More @{VICTORY_LIVE_QUADS='0'}` (which makes the shaders again once). Why
+  is not found yet.
+- **The stand-in for the title's traced light reads the wrong view for the
+  scene's depth** (a stencil plane, found 2026-11-29): its shading of creases
+  and corners never acts. `VICTORY_AMBIENT_TRUE_DEPTH=1` reads the right one;
+  it changes the picture and has not been looked at in play, so it is off.
 - **Memory is tight on 32 GB:** 0.2 to 1.3 GB of commit is left in play, and a
   run ends when the system refuses more. Since 2026-11-28 `scripts\play.ps1`
   holds less on the card and in its own lists (see "Fixed here"): 24.6 GB of
@@ -328,6 +379,13 @@ is read.
 | `VICTORY_BVH_SIZE_ANSWER=0` | With `-RayTracing`: a structure's packed size is not answered at the builder's call, as before the night of 2026-11-28 (`VICTORY_BVH_TRACE=1` writes a count of copies that landed on others every 600 frames) |
 | `VICTORY_QUAD_GUARD=1` | Off. Pixel programs that read a neighbouring pixel inside a branch take their own value where the neighbour is not running, in place of a stale one. Its price: such pixels at an edge take the sharpest level of their texture. The pixel shaders are translated once more under a name of their own. One run, with its pipelines still being made: not judged |
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
+| `VICTORY_HALF_VIEWS=0` | 16-bit values through tables as before 2026-11-29 (the faces' formula pass then has its own fix again); the shaders are made again once |
+| `VICTORY_LIVE_QUADS=0` | A discarded pixel leaves its program at once, as before pull request 4: without the black flickering light, and without that request's fix for glass; the shaders are made again once |
+| `VICTORY_KEPT_SWEEP=<frames>` | 120 in `play.ps1`. A slot left showing another texture after its swap was lost is made again after that many frames; `0` counts such slots and leaves them |
+| `VICTORY_COPY_CLIP=0` | A texture copy larger than its destination level is passed whole, as before 2026-11-29 (still counted in the log) |
+| `VICTORY_PLACE_TAKEN=0` | With `-RayTracing`: a page placed on the card at a submission is sent again at the next look, as before 2026-11-29 |
+| `VICTORY_AMBIENT_TRUE_DEPTH=1` | Off. The stand-in for traced light reads the scene's depth from the resolve's depth view, not its stencil plane. Changes the picture without ray tracing; not looked at in play yet |
+| `VICTORY_BAKE_BY_NAME=0` | The decoration bakes that get a texture pass ahead of them are the listed programs only, as before 2026-11-29 |
 
 ## How to run it
 
@@ -587,6 +645,16 @@ here.
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**:
   the whole-number translation of the faces' formula pass (its commit names
   a pull request 12 of that project as the source).
+- **[MJ26gaming/victory-rdna4-linux-rt-MJ26](https://github.com/MJ26gaming/victory-rdna4-linux-rt-MJ26)**
+  (2026-11-29), and through it the VI-BR-PORT line it is built on: **edsuuu**
+  (the sweep of slots whose swap was lost, the copy cut to its level, the
+  warnings around decoration bakes, the depth view of the traced light's
+  resolve, renderer ports 6 and 7), **tippythetaidum** (16-bit values through
+  tables as whole numbers), **Taynan Piza** (placed pages keep their
+  write-watch number), and its own measurements of which settings to run
+  together.
+- **jac4e** (pull request 4 here) and **Serph91P** (the same change for
+  avatarmanz/VIctory-7900XTX): discarded pixels that go on with their quad.
 - **hashcat**: AMD FidelityFX frame generation on the host's upscaled frames
   (`-FrameGen`), got working on this project by porting **SlaktarnVI**'s
   implementation of frame generation.

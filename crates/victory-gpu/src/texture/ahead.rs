@@ -330,6 +330,11 @@ pub(crate) fn there(resource: This) -> bool {
     crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
 }
 
+/// Whether `copy`'s first upload ran here (on the copy queue) and is done.
+pub(crate) fn done(copy: &HostTexture) -> bool {
+    copy.ahead.load(Relaxed) == DONE
+}
+
 /// The state of [`HostTexture::ahead`] of a new host copy.
 pub(crate) fn fresh() -> AtomicU8 {
     AtomicU8::new(NONE)

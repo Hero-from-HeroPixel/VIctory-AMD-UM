@@ -359,6 +359,7 @@ impl Shader {
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
+                        half_views = t.host.half_views.len(),
                         "shader translated"
                     ),
                     Err(e) => tracing::warn!(
@@ -412,7 +413,7 @@ impl Shader {
     }
 
     /// The name the title's build left in its container ([`named`]).
-    fn name_kept(&self) -> Option<&str> {
+    pub(crate) fn name_kept(&self) -> Option<&str> {
         self.name
             .get_or_init(|| self.bytes().and_then(|b| named(&b).map(Into::into)))
             .as_deref()
@@ -464,7 +465,7 @@ fn translate(container: &[u8], quad: bool) -> Result<(Translated, Option<std::pa
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.written);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.written).with_halves(&host.half_views);
     Ok((
         Translated {
             host,
